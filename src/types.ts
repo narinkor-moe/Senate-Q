@@ -42,6 +42,7 @@ export interface ScheduledQuestion {
   nextPostponedDate?: string; // วันที่เลื่อนต่อไปในรอบนี้ (เช่น จากคอลัมน์ E, F, G, H, I, J, K)
   postponeColLetter?: string; // ตัวอักษรคอลัมน์ใน Google Sheet เช่น 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'
   projectionType?: 'official_agenda' | 'postponed_priority' | 'projected_regular'; // ประเภทการบรรจุ
+  rescheduledToDate?: string; // วันที่นัดประชุมใหม่กรณีวันจันทร์เดิมงดประชุม
 }
 
 export interface WeeklySchedule {

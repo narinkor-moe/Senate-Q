@@ -69,6 +69,7 @@ import {
 import { subscribeSharedCalendar, saveSharedCalendarToCloud } from './firebase';
 
 const STORAGE_KEY_HOLIDAYS = 'senate_official_holidays';
+const STORAGE_KEY_MIGRATED_OCT26 = 'senate_migrated_2026_10_26_v1';
 
 export default function App() {
   // 1. All questions state
@@ -89,14 +90,27 @@ export default function App() {
   const [holidays, setHolidays] = useState<Record<string, string>>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_HOLIDAYS);
-      if (saved) {
+      if (saved !== null) {
         const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-          // If 2026-10-26 was cached as a holiday, remove it so 26 Oct 2569 meeting is active
-          if (parsed['2026-10-26']) {
-            delete parsed['2026-10-26'];
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          // One-time legacy migration: clear cached 2026-10-26 only once if not yet migrated
+          let alreadyMigrated = false;
+          try {
+            alreadyMigrated = localStorage.getItem(STORAGE_KEY_MIGRATED_OCT26) === '1';
+          } catch {
+            // ignore
+          }
+          if (!alreadyMigrated) {
+            if (parsed['2026-10-26']) {
+              delete parsed['2026-10-26'];
+              try {
+                localStorage.setItem(STORAGE_KEY_HOLIDAYS, JSON.stringify(parsed));
+              } catch {
+                // ignore
+              }
+            }
             try {
-              localStorage.setItem(STORAGE_KEY_HOLIDAYS, JSON.stringify(parsed));
+              localStorage.setItem(STORAGE_KEY_MIGRATED_OCT26, '1');
             } catch {
               // ignore
             }
@@ -107,7 +121,7 @@ export default function App() {
     } catch (e) {
       console.error('Error loading holidays from localStorage', e);
     }
-    return THAI_PUBLIC_HOLIDAYS;
+    return { ...THAI_PUBLIC_HOLIDAYS };
   });
 
   const [isHolidayModalOpen, setIsHolidayModalOpen] = useState(false);
@@ -117,9 +131,9 @@ export default function App() {
   const [specialMeetings, setSpecialMeetings] = useState<Record<string, string>>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_SPECIAL_MEETINGS);
-      if (saved) {
+      if (saved !== null) {
         const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object') {
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           return parsed;
         }
       }
@@ -128,6 +142,11 @@ export default function App() {
     }
     return {};
   });
+
+  const holidaysRef = useRef<Record<string, string>>(holidays);
+  const specialMeetingsRef = useRef<Record<string, string>>(specialMeetings);
+  holidaysRef.current = holidays;
+  specialMeetingsRef.current = specialMeetings;
 
   // 4. User Role & Authentication State
   // Requirement: admin (password: admin1234) has full access; general user has no password and cannot use postpone to Google Sheet
@@ -225,7 +244,11 @@ export default function App() {
     return '2026-10-30';
   });
 
+  const sessionClosingDateRef = useRef<string>(sessionClosingDate);
+  sessionClosingDateRef.current = sessionClosingDate;
+
   const handleSessionClosingDateChange = (dateVal: string) => {
+    sessionClosingDateRef.current = dateVal;
     setSessionClosingDate(dateVal);
     try {
       if (dateVal) {
@@ -351,7 +374,13 @@ export default function App() {
     const unsubscribe = subscribeSharedCalendar(
       (sharedData, exists) => {
         if (exists) {
-          if (sharedData.customHolidays && Object.keys(sharedData.customHolidays).length > 0) {
+          if (
+            sharedData.customHolidays !== undefined &&
+            sharedData.customHolidays !== null &&
+            typeof sharedData.customHolidays === 'object' &&
+            !Array.isArray(sharedData.customHolidays)
+          ) {
+            holidaysRef.current = sharedData.customHolidays;
             setHolidays(sharedData.customHolidays);
             try {
               localStorage.setItem(STORAGE_KEY_HOLIDAYS, JSON.stringify(sharedData.customHolidays));
@@ -359,7 +388,13 @@ export default function App() {
               console.error(e);
             }
           }
-          if (sharedData.specialMeetings !== undefined) {
+          if (
+            sharedData.specialMeetings !== undefined &&
+            sharedData.specialMeetings !== null &&
+            typeof sharedData.specialMeetings === 'object' &&
+            !Array.isArray(sharedData.specialMeetings)
+          ) {
+            specialMeetingsRef.current = sharedData.specialMeetings;
             setSpecialMeetings(sharedData.specialMeetings);
             try {
               localStorage.setItem(STORAGE_KEY_SPECIAL_MEETINGS, JSON.stringify(sharedData.specialMeetings));
@@ -367,10 +402,15 @@ export default function App() {
               console.error(e);
             }
           }
-          if (sharedData.sessionClosingDate) {
+          if (sharedData.sessionClosingDate !== undefined) {
+            sessionClosingDateRef.current = sharedData.sessionClosingDate;
             setSessionClosingDate(sharedData.sessionClosingDate);
             try {
-              localStorage.setItem(STORAGE_KEY_SESSION_CLOSING_DATE, sharedData.sessionClosingDate);
+              if (sharedData.sessionClosingDate) {
+                localStorage.setItem(STORAGE_KEY_SESSION_CLOSING_DATE, sharedData.sessionClosingDate);
+              } else {
+                localStorage.removeItem(STORAGE_KEY_SESSION_CLOSING_DATE);
+              }
             } catch (e) {
               console.error(e);
             }
@@ -379,9 +419,9 @@ export default function App() {
         } else {
           // Document does not exist yet on cloud: seed with current configuration
           saveSharedCalendarToCloud({
-            customHolidays: holidays,
-            specialMeetings: specialMeetings,
-            sessionClosingDate: sessionClosingDate,
+            customHolidays: holidaysRef.current,
+            specialMeetings: specialMeetingsRef.current,
+            sessionClosingDate: sessionClosingDateRef.current,
           })
             .then(() => setCloudSyncStatus('synced'))
             .catch((err) => {
@@ -404,132 +444,93 @@ export default function App() {
     handleRefreshFromGoogleSheet(false);
   }, [handleRefreshFromGoogleSheet]);
 
+  const persistHolidaysUpdate = useCallback((next: Record<string, string>) => {
+    holidaysRef.current = next;
+    setHolidays(next);
+    try {
+      localStorage.setItem(STORAGE_KEY_HOLIDAYS, JSON.stringify(next));
+    } catch (e) {
+      console.error(e);
+    }
+    setCloudSyncStatus('syncing');
+    saveSharedCalendarToCloud({ customHolidays: next })
+      .then(() => setCloudSyncStatus('synced'))
+      .catch((err) => {
+        console.warn('Cloud sync failed for holidays:', err);
+        setCloudSyncStatus('offline');
+      });
+  }, []);
+
+  const persistSpecialMeetingsUpdate = useCallback((next: Record<string, string>) => {
+    specialMeetingsRef.current = next;
+    setSpecialMeetings(next);
+    try {
+      localStorage.setItem(STORAGE_KEY_SPECIAL_MEETINGS, JSON.stringify(next));
+    } catch (e) {
+      console.error(e);
+    }
+    setCloudSyncStatus('syncing');
+    saveSharedCalendarToCloud({ specialMeetings: next })
+      .then(() => setCloudSyncStatus('synced'))
+      .catch((err) => {
+        console.warn('Cloud sync failed for special meetings:', err);
+        setCloudSyncStatus('offline');
+      });
+  }, []);
+
   // Toggle Cancel Meeting (วันงดประชุม) for a specific Monday
   const handleToggleCancelMeeting = (dateStr: string, reason: string = 'วันงดประชุม (มติที่ประชุม)') => {
-    setHolidays((prev) => {
-      const next = { ...prev };
-      if (next[dateStr]) {
-        delete next[dateStr];
-      } else {
-        next[dateStr] = reason;
-      }
-      try {
-        localStorage.setItem(STORAGE_KEY_HOLIDAYS, JSON.stringify(next));
-      } catch (e) {
-        console.error(e);
-      }
-      setCloudSyncStatus('syncing');
-      saveSharedCalendarToCloud({ customHolidays: next })
-        .then(() => setCloudSyncStatus('synced'))
-        .catch(() => setCloudSyncStatus('offline'));
-      return next;
-    });
+    const next = { ...holidaysRef.current };
+    if (next[dateStr]) {
+      delete next[dateStr];
+    } else {
+      next[dateStr] = reason;
+    }
+    persistHolidaysUpdate(next);
   };
 
   // Save / Add / Edit a Holiday
   const handleSaveHoliday = (date: string, name: string, oldDate?: string) => {
-    setHolidays((prev) => {
-      const next = { ...prev };
-      if (oldDate && oldDate !== date) {
-        delete next[oldDate];
-      }
-      next[date] = name;
-      try {
-        localStorage.setItem(STORAGE_KEY_HOLIDAYS, JSON.stringify(next));
-      } catch (e) {
-        console.error(e);
-      }
-      setCloudSyncStatus('syncing');
-      saveSharedCalendarToCloud({ customHolidays: next })
-        .then(() => setCloudSyncStatus('synced'))
-        .catch(() => setCloudSyncStatus('offline'));
-      return next;
-    });
+    const next = { ...holidaysRef.current };
+    if (oldDate && oldDate !== date) {
+      delete next[oldDate];
+    }
+    next[date] = name;
+    persistHolidaysUpdate(next);
   };
 
   // Delete a Holiday
   const handleDeleteHoliday = (date: string) => {
-    setHolidays((prev) => {
-      const next = { ...prev };
-      delete next[date];
-      try {
-        localStorage.setItem(STORAGE_KEY_HOLIDAYS, JSON.stringify(next));
-      } catch (e) {
-        console.error(e);
-      }
-      setCloudSyncStatus('syncing');
-      saveSharedCalendarToCloud({ customHolidays: next })
-        .then(() => setCloudSyncStatus('synced'))
-        .catch(() => setCloudSyncStatus('offline'));
-      return next;
-    });
+    const next = { ...holidaysRef.current };
+    delete next[date];
+    persistHolidaysUpdate(next);
   };
 
   // Reset Holidays to official Thai defaults
   const handleResetHolidays = () => {
-    setHolidays(THAI_PUBLIC_HOLIDAYS);
-    try {
-      localStorage.removeItem(STORAGE_KEY_HOLIDAYS);
-    } catch (e) {
-      console.error(e);
-    }
-    setCloudSyncStatus('syncing');
-    saveSharedCalendarToCloud({ customHolidays: THAI_PUBLIC_HOLIDAYS })
-      .then(() => setCloudSyncStatus('synced'))
-      .catch(() => setCloudSyncStatus('offline'));
+    persistHolidaysUpdate({ ...THAI_PUBLIC_HOLIDAYS });
   };
 
   // Save / Add / Edit a Special Meeting (วันนัดประชุมเป็นพิเศษ)
   const handleSaveSpecialMeeting = (date: string, name: string, oldDate?: string) => {
-    setSpecialMeetings((prev) => {
-      const next = { ...prev };
-      if (oldDate && oldDate !== date) {
-        delete next[oldDate];
-      }
-      next[date] = name;
-      try {
-        localStorage.setItem(STORAGE_KEY_SPECIAL_MEETINGS, JSON.stringify(next));
-      } catch (e) {
-        console.error(e);
-      }
-      setCloudSyncStatus('syncing');
-      saveSharedCalendarToCloud({ specialMeetings: next })
-        .then(() => setCloudSyncStatus('synced'))
-        .catch(() => setCloudSyncStatus('offline'));
-      return next;
-    });
+    const next = { ...specialMeetingsRef.current };
+    if (oldDate && oldDate !== date) {
+      delete next[oldDate];
+    }
+    next[date] = name;
+    persistSpecialMeetingsUpdate(next);
   };
 
   // Delete a Special Meeting (วันนัดประชุมเป็นพิเศษ)
   const handleDeleteSpecialMeeting = (date: string) => {
-    setSpecialMeetings((prev) => {
-      const next = { ...prev };
-      delete next[date];
-      try {
-        localStorage.setItem(STORAGE_KEY_SPECIAL_MEETINGS, JSON.stringify(next));
-      } catch (e) {
-        console.error(e);
-      }
-      setCloudSyncStatus('syncing');
-      saveSharedCalendarToCloud({ specialMeetings: next })
-        .then(() => setCloudSyncStatus('synced'))
-        .catch(() => setCloudSyncStatus('offline'));
-      return next;
-    });
+    const next = { ...specialMeetingsRef.current };
+    delete next[date];
+    persistSpecialMeetingsUpdate(next);
   };
 
   // Reset Special Meetings
   const handleResetSpecialMeetings = () => {
-    setSpecialMeetings({});
-    try {
-      localStorage.removeItem(STORAGE_KEY_SPECIAL_MEETINGS);
-    } catch (e) {
-      console.error(e);
-    }
-    setCloudSyncStatus('syncing');
-    saveSharedCalendarToCloud({ specialMeetings: {} })
-      .then(() => setCloudSyncStatus('synced'))
-      .catch(() => setCloudSyncStatus('offline'));
+    persistSpecialMeetingsUpdate({});
   };
 
   // Open Postpone Modal for a question
@@ -755,7 +756,7 @@ export default function App() {
       setAgendaTypeFilter('all');
 
       // Check results
-      const finalSim = computeWeeklySchedules(questions, postponedIds, startDate, optimalWeeks, holidays);
+      const finalSim = computeWeeklySchedules(questions, postponedIds, startDate, optimalWeeks, holidays, specialMeetings);
       const totalScheduled = finalSim.schedules.reduce((sum, s) => sum + s.questions.length, 0);
       const remainingCount = finalSim.remainingQuestions.length;
 
@@ -778,7 +779,7 @@ export default function App() {
       });
       setTimeout(() => setToastMessage(null), 4000);
     }
-  }, [questions, postponedIds, startDate, maxWeeks, holidays]);
+  }, [questions, postponedIds, startDate, maxWeeks, holidays, specialMeetings]);
 
   // Asker Statistics States & Derived Engine
   const [isAskerStatsModalOpen, setIsAskerStatsModalOpen] = useState(false);
@@ -852,7 +853,7 @@ export default function App() {
       if (!hasAfterInCurrent && questionsAfterClosingCount > 0) {
         let requiredW = 12;
         for (let w = 6; w <= 50; w++) {
-          const sim = computeWeeklySchedules(questions, postponedIds, startDate, w, holidays);
+          const sim = computeWeeklySchedules(questions, postponedIds, startDate, w, holidays, specialMeetings);
           if (sim.schedules.some((s) => s.date > sessionClosingDate)) {
             requiredW = Math.max(w + 2, 12);
             break;
@@ -870,7 +871,7 @@ export default function App() {
     } else {
       setOnlyAfterClosingFilter(false);
     }
-  }, [sessionClosingDate, onlyAfterClosingFilter, schedules, questionsAfterClosingCount, questions, postponedIds, startDate, holidays]);
+  }, [sessionClosingDate, onlyAfterClosingFilter, schedules, questionsAfterClosingCount, questions, postponedIds, startDate, holidays, specialMeetings]);
 
   // Add new question handler
   const handleAddQuestion = (newQ: Omit<QuestionItem, 'id'>) => {

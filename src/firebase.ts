@@ -5,7 +5,8 @@ import {
   doc,
   getDocFromServer,
   onSnapshot,
-  setDoc
+  setDoc,
+  updateDoc
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -56,7 +57,7 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -74,7 +75,7 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     path
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  return errInfo;
+  throw new Error(JSON.stringify(errInfo));
 }
 
 export interface SharedCalendarData {
@@ -106,27 +107,50 @@ export function subscribeSharedCalendar(
       }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, `${CALENDAR_DOC_PATH}/${CALENDAR_DOC_ID}`);
       if (onError) onError(error);
+      handleFirestoreError(error, OperationType.GET, `${CALENDAR_DOC_PATH}/${CALENDAR_DOC_ID}`);
     }
   );
 }
 
 /**
  * Saves calendar configuration to Cloud Firestore so all devices get identical data.
+ * Uses updateDoc so map fields (customHolidays, specialMeetings) are replaced whole
+ * rather than deep-merged, ensuring deleted or edited holiday keys are removed on server.
  */
 export async function saveSharedCalendarToCloud(data: Partial<SharedCalendarData>) {
   const docRef = doc(db, CALENDAR_DOC_PATH, CALENDAR_DOC_ID);
-  const payload: SharedCalendarData = {
-    ...data,
+  const cleanPayload: Record<string, unknown> = {
     updatedAt: new Date().toISOString(),
   };
 
+  if (data.customHolidays !== undefined) {
+    cleanPayload.customHolidays = data.customHolidays;
+  }
+  if (data.specialMeetings !== undefined) {
+    cleanPayload.specialMeetings = data.specialMeetings;
+  }
+  if (data.sessionClosingDate !== undefined) {
+    cleanPayload.sessionClosingDate = data.sessionClosingDate;
+  }
+
+  const docPath = `${CALENDAR_DOC_PATH}/${CALENDAR_DOC_ID}`;
+
   try {
-    await setDoc(docRef, payload, { merge: true });
+    await updateDoc(docRef, cleanPayload);
     return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${CALENDAR_DOC_PATH}/${CALENDAR_DOC_ID}`);
-    throw error;
+  } catch (error: any) {
+    const isNotFound =
+      error?.code === 'not-found' ||
+      String(error?.message || '').includes('No document to update');
+    if (isNotFound) {
+      try {
+        await setDoc(docRef, cleanPayload);
+        return true;
+      } catch (createError) {
+        handleFirestoreError(createError, OperationType.CREATE, docPath);
+      }
+    }
+    handleFirestoreError(error, OperationType.UPDATE, docPath);
   }
 }

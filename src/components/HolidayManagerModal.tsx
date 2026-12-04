@@ -1,7 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   CalendarOff,
-  Calendar,
   Plus,
   Edit2,
   Trash2,
@@ -10,11 +9,7 @@ import {
   Check,
   X,
   AlertTriangle,
-  Info,
-  Sparkles,
   CalendarDays,
-  Clock,
-  ShieldCheck,
   CalendarCheck,
   CalendarPlus,
   Cloud
@@ -23,7 +18,6 @@ import {
   formatThaiDateWithDayOfWeek,
   getDayOfWeekThai,
   isMondayDate,
-  THAI_PUBLIC_HOLIDAYS
 } from '../scheduler';
 
 interface HolidayManagerModalProps {
@@ -53,6 +47,13 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
   onResetSpecialMeetings,
   cloudSyncStatus = 'synced',
 }) => {
+  const modalBodyRef = useRef<HTMLDivElement>(null);
+  const holidayFormRef = useRef<HTMLDivElement>(null);
+  const holidayNameInputRef = useRef<HTMLInputElement>(null);
+  const specialFormRef = useRef<HTMLDivElement>(null);
+  const specialNameInputRef = useRef<HTMLInputElement>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // --- 1. Public Holidays Form State ---
   const [inputDate, setInputDate] = useState<string>('');
   const [inputName, setInputName] = useState<string>('');
@@ -67,12 +68,39 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
   const [specialFormError, setSpecialFormError] = useState<string | null>(null);
   const [confirmDeleteSpecialDate, setConfirmDeleteSpecialDate] = useState<string | null>(null);
 
-  // Search & Filter state
+  // Search, Filter & Inline Confirmation state
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [filterType, setFilterType] = useState<
     'all' | 'monday_only' | 'cancelled_only' | 'holiday_only' | 'special_only' | '2026' | '2027'
   >('all');
   const [confirmDeleteDate, setConfirmDeleteDate] = useState<string | null>(null);
+  const [confirmResetHolidays, setConfirmResetHolidays] = useState<boolean>(false);
+  const [confirmResetSpecials, setConfirmResetSpecials] = useState<boolean>(false);
+
+  const showSuccessNotice = (message: string, durationMs: number = 3500) => {
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    setSuccessNotice(message);
+    noticeTimerRef.current = setTimeout(() => {
+      setSuccessNotice(null);
+      noticeTimerRef.current = null;
+    }, durationMs);
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      setConfirmDeleteDate(null);
+      setConfirmDeleteSpecialDate(null);
+      setConfirmResetHolidays(false);
+      setConfirmResetSpecials(false);
+    }
+    return () => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, [isOpen]);
 
   // Quick preset titles for Public Holidays
   const PRESET_NAMES = [
@@ -183,8 +211,16 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
     setInputName(name);
     setEditingOldDate(date);
     setFormError(null);
-    setSuccessNotice(null);
     setConfirmDeleteDate(null);
+    setConfirmResetHolidays(false);
+    if (modalBodyRef.current) {
+      modalBodyRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      holidayFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    setTimeout(() => {
+      holidayNameInputRef.current?.focus();
+    }, 150);
   };
 
   const handleCancelEditHoliday = () => {
@@ -197,7 +233,6 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
   const handleHolidayFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    setSuccessNotice(null);
 
     const trimmedDate = inputDate.trim();
     const trimmedName = inputName.trim();
@@ -217,39 +252,39 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
       return;
     }
 
+    const wasEditing = editingOldDate;
     onSaveHoliday(trimmedDate, trimmedName, editingOldDate || undefined);
 
     const isMonday = isMondayDate(trimmedDate);
-    setSuccessNotice(
-      editingOldDate
-        ? `แก้ไขวันหยุด "${trimmedName}" เรียบร้อยแล้ว${isMonday ? ' (ตรงกับวันจันทร์: ระบบปรับวาระอัตโนมัติ)' : ''}`
-        : `เพิ่มวันหยุด "${trimmedName}" เรียบร้อยแล้ว${isMonday ? ' (ตรงกับวันจันทร์: ระบบปรับวาระอัตโนมัติ)' : ''}`
+    showSuccessNotice(
+      wasEditing
+        ? `แก้ไขวันหยุด "${trimmedName}" (${formatThaiDateWithDayOfWeek(trimmedDate)}) เรียบร้อยแล้ว${isMonday ? ' (ตรงกับวันจันทร์: ระบบปรับวาระอัตโนมัติ)' : ''}`
+        : `เพิ่มวันหยุด "${trimmedName}" (${formatThaiDateWithDayOfWeek(trimmedDate)}) เรียบร้อยแล้ว${isMonday ? ' (ตรงกับวันจันทร์: ระบบปรับวาระอัตโนมัติ)' : ''}`,
+      4000
     );
 
     // Reset form
     setInputDate('');
     setInputName('');
     setEditingOldDate(null);
-    setTimeout(() => setSuccessNotice(null), 4000);
   };
 
   const handleDeleteHolidayItem = (date: string) => {
+    const deletedName = holidays[date] || date;
     onDeleteHoliday(date);
     setConfirmDeleteDate(null);
     if (editingOldDate === date) {
       handleCancelEditHoliday();
     }
-    setSuccessNotice(`ลบวันหยุดวันที่ ${date} สำเร็จ`);
-    setTimeout(() => setSuccessNotice(null), 3000);
+    showSuccessNotice(`ลบวันหยุด "${deletedName}" (${date}) สำเร็จ ระบบคำนวณวาระใหม่แล้ว`, 3500);
   };
 
-  const handleResetHolidaysList = () => {
-    if (window.confirm('คุณต้องการคืนค่าวันหยุดนักขัตฤกษ์ทั้งหมดให้เป็นค่ามาตรฐานของทางการไทยใช่หรือไม่?')) {
-      onResetHolidays();
-      handleCancelEditHoliday();
-      setSuccessNotice('คืนค่าวันหยุดนักขัตฤกษ์มาตรฐานเรียบร้อยแล้ว');
-      setTimeout(() => setSuccessNotice(null), 3000);
-    }
+  const handleConfirmResetHolidays = () => {
+    onResetHolidays();
+    handleCancelEditHoliday();
+    setConfirmResetHolidays(false);
+    setConfirmDeleteDate(null);
+    showSuccessNotice('คืนค่าวันหยุดนักขัตฤกษ์มาตรฐานเรียบร้อยแล้ว', 3500);
   };
 
   // --- Handlers for Special Meetings ---
@@ -258,8 +293,12 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
     setInputSpecialName(name);
     setEditingOldSpecialDate(date);
     setSpecialFormError(null);
-    setSuccessNotice(null);
     setConfirmDeleteSpecialDate(null);
+    setConfirmResetSpecials(false);
+    specialFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    setTimeout(() => {
+      specialNameInputRef.current?.focus();
+    }, 150);
   };
 
   const handleCancelEditSpecial = () => {
@@ -272,7 +311,6 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
   const handleSpecialFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setSpecialFormError(null);
-    setSuccessNotice(null);
 
     const trimmedDate = inputSpecialDate.trim();
     const trimmedName = inputSpecialName.trim();
@@ -292,22 +330,23 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
       return;
     }
 
+    const wasEditing = editingOldSpecialDate;
     if (onSaveSpecialMeeting) {
       onSaveSpecialMeeting(trimmedDate, trimmedName, editingOldSpecialDate || undefined);
     }
 
     const dayName = getDayOfWeekThai(trimmedDate);
-    setSuccessNotice(
-      editingOldSpecialDate
+    showSuccessNotice(
+      wasEditing
         ? `แก้ไขวันนัดประชุมเป็นพิเศษ "${trimmedName}" (${dayName}ที่ ${trimmedDate}) เรียบร้อยแล้ว`
-        : `เพิ่มวันนัดประชุมเป็นพิเศษ "${trimmedName}" (${dayName}ที่ ${trimmedDate}) เรียบร้อยแล้ว`
+        : `เพิ่มวันนัดประชุมเป็นพิเศษ "${trimmedName}" (${dayName}ที่ ${trimmedDate}) เรียบร้อยแล้ว`,
+      4000
     );
 
     // Reset special form
     setInputSpecialDate('');
     setInputSpecialName('');
     setEditingOldSpecialDate(null);
-    setTimeout(() => setSuccessNotice(null), 4000);
   };
 
   const handleDeleteSpecialItem = (date: string) => {
@@ -318,14 +357,25 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
     if (editingOldSpecialDate === date) {
       handleCancelEditSpecial();
     }
-    setSuccessNotice(`ลบวันนัดประชุมเป็นพิเศษวันที่ ${date} สำเร็จ`);
-    setTimeout(() => setSuccessNotice(null), 3000);
+    showSuccessNotice(`ลบวันนัดประชุมเป็นพิเศษวันที่ ${date} สำเร็จ`, 3500);
+  };
+
+  const handleConfirmResetSpecials = () => {
+    if (onResetSpecialMeetings) {
+      onResetSpecialMeetings();
+    }
+    handleCancelEditSpecial();
+    setConfirmResetSpecials(false);
+    setConfirmDeleteSpecialDate(null);
+    showSuccessNotice('ล้างรายการวันนัดประชุมเป็นพิเศษเรียบร้อยแล้ว', 3500);
   };
 
   // Previews
   const inputDayOfWeek = inputDate ? getDayOfWeekThai(inputDate) : '';
   const inputIsMonday = inputDate ? isMondayDate(inputDate) : false;
   const inputThaiFull = inputDate ? formatThaiDateWithDayOfWeek(inputDate) : '';
+  const inputOverwriteHolidayName =
+    inputDate && inputDate !== editingOldDate ? holidays[inputDate] : undefined;
 
   const inputSpecialDayOfWeek = inputSpecialDate ? getDayOfWeekThai(inputSpecialDate) : '';
   const inputSpecialIsMonday = inputSpecialDate ? isMondayDate(inputSpecialDate) : false;
@@ -367,11 +417,23 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
                   </span>
                 )}
                 <span
-                  className="bg-sky-100 text-sky-900 border border-sky-300 px-2 py-0.5 rounded-full text-xs font-semibold flex items-center gap-1"
+                  className={`px-2 py-0.5 rounded-full text-xs font-semibold flex items-center gap-1 border ${
+                    cloudSyncStatus === 'synced'
+                      ? 'bg-sky-100 text-sky-900 border-sky-300'
+                      : cloudSyncStatus === 'syncing'
+                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                      : 'bg-rose-100 text-rose-900 border-rose-300'
+                  }`}
                   title="ข้อมูลปฏิทินวันหยุด วันงดประชุม และวันนัดประชุมเป็นพิเศษ ซิงก์เชื่อมโยงผ่าน Cloud Firestore ทุกอุปกรณ์ใช้ข้อมูลเดียวกันแบบเรียลไทม์"
                 >
-                  <Cloud className="w-3.5 h-3.5 text-sky-600" />
-                  ซิงก์คลาวด์ทุกอุปกรณ์
+                  <Cloud className={`w-3.5 h-3.5 ${
+                    cloudSyncStatus === 'synced' ? 'text-sky-600' : cloudSyncStatus === 'syncing' ? 'text-amber-600' : 'text-rose-600'
+                  }`} />
+                  {cloudSyncStatus === 'synced'
+                    ? 'ซิงก์คลาวด์ทุกอุปกรณ์'
+                    : cloudSyncStatus === 'syncing'
+                    ? 'กำลังซิงก์คลาวด์...'
+                    : 'บันทึกเฉพาะเครื่อง (ออฟไลน์)'}
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
@@ -391,7 +453,7 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
         </div>
 
         {/* Scrollable Modal Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div ref={modalBodyRef} className="flex-1 overflow-y-auto p-6 space-y-6">
           
           {/* Notification Alert */}
           {successNotice && (
@@ -402,11 +464,14 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
           )}
 
           {/* SECTION 1: Form Add or Edit Holiday (เพิ่มวันหยุดราชการใหม่) */}
-          <div className={`p-4 rounded-xl border transition-all ${
-            editingOldDate
-              ? 'bg-amber-50/50 border-amber-300 ring-2 ring-amber-200/50'
-              : 'bg-slate-50/70 border-slate-200'
-          }`}>
+          <div
+            ref={holidayFormRef}
+            className={`p-4 rounded-xl border transition-all ${
+              editingOldDate
+                ? 'bg-amber-50/70 border-amber-400 ring-2 ring-amber-200/70 shadow-sm'
+                : 'bg-slate-50/70 border-slate-200'
+            }`}
+          >
             <div className="flex items-center justify-between mb-3">
               <span className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
                 {editingOldDate ? (
@@ -456,6 +521,7 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
                   </label>
                   <div className="flex gap-2">
                     <input
+                      ref={holidayNameInputRef}
                       type="text"
                       value={inputName}
                       onChange={(e) => setInputName(e.target.value)}
@@ -504,6 +570,13 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
                       ตรงกับ{inputDayOfWeek} (ไม่ใช่วันจันทร์ ไม่กระทบต่อการประชุมสภา)
                     </span>
                   )}
+
+                  {inputOverwriteHolidayName && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-100 text-amber-900 border border-amber-300">
+                      <AlertTriangle className="w-3 h-3 text-amber-700" />
+                      วันที่นี้มีวันหยุด &quot;{inputOverwriteHolidayName}&quot; อยู่แล้ว (บันทึกจะแทนที่รายการเดิม)
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -532,11 +605,14 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
           </div>
 
           {/* SECTION 2: วันนัดประชุมเป็นพิเศษ (Special Meeting Dates Section - Directly under เพิ่มวันหยุดราชการใหม่) */}
-          <div className={`p-4.5 rounded-xl border transition-all ${
-            editingOldSpecialDate
-              ? 'bg-indigo-50/70 border-indigo-300 ring-2 ring-indigo-200/60'
-              : 'bg-gradient-to-br from-indigo-50/40 via-sky-50/20 to-slate-50/60 border-indigo-200/90 shadow-2xs'
-          }`}>
+          <div
+            ref={specialFormRef}
+            className={`p-4.5 rounded-xl border transition-all ${
+              editingOldSpecialDate
+                ? 'bg-indigo-50/70 border-indigo-300 ring-2 ring-indigo-200/60'
+                : 'bg-gradient-to-br from-indigo-50/40 via-sky-50/20 to-slate-50/60 border-indigo-200/90 shadow-2xs'
+            }`}
+          >
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-2">
                 <div className="p-1.5 rounded-lg bg-indigo-600 text-white shadow-2xs">
@@ -596,6 +672,7 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
                   </label>
                   <div className="flex gap-2">
                     <input
+                      ref={specialNameInputRef}
                       type="text"
                       value={inputSpecialName}
                       onChange={(e) => setInputSpecialName(e.target.value)}
@@ -687,20 +764,33 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
                   <span>รายการวันนัดประชุมเป็นพิเศษที่กำหนดไว้ ({specialCount} วัน)</span>
                 </span>
                 {specialCount > 0 && onResetSpecialMeetings && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (window.confirm('คุณต้องการล้างรายการวันนัดประชุมเป็นพิเศษทั้งหมดใช่หรือไม่?')) {
-                        onResetSpecialMeetings();
-                        handleCancelEditSpecial();
-                        setSuccessNotice('ล้างรายการวันนัดประชุมเป็นพิเศษเรียบร้อยแล้ว');
-                        setTimeout(() => setSuccessNotice(null), 3000);
-                      }
-                    }}
-                    className="text-[11px] text-slate-400 hover:text-rose-600 underline font-normal cursor-pointer"
-                  >
-                    ล้างรายการวันนัดพิเศษทั้งหมด
-                  </button>
+                  confirmResetSpecials ? (
+                    <div className="flex items-center gap-1.5 bg-rose-50 border border-rose-300 px-2 py-1 rounded-lg animate-in fade-in">
+                      <span className="text-[11px] text-rose-800 font-bold">ยืนยันล้างวันนัดพิเศษทั้งหมด?</span>
+                      <button
+                        type="button"
+                        onClick={handleConfirmResetSpecials}
+                        className="px-2 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[11px] font-bold transition-colors cursor-pointer"
+                      >
+                        ลบทั้งหมด
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetSpecials(false)}
+                        className="px-1.5 py-0.5 text-slate-600 hover:text-slate-800 text-[11px] font-medium cursor-pointer"
+                      >
+                        ยกเลิก
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetSpecials(true)}
+                      className="text-[11px] text-slate-500 hover:text-rose-600 underline font-normal cursor-pointer"
+                    >
+                      ล้างรายการวันนัดพิเศษทั้งหมด
+                    </button>
+                  )
                 )}
               </div>
 
@@ -1106,15 +1196,37 @@ export const HolidayManagerModal: React.FC<HolidayManagerModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between shrink-0">
-          <button
-            type="button"
-            onClick={handleResetHolidaysList}
-            className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 font-medium hover:underline cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
-            <span>คืนค่าวันหยุดมาตรฐาน (ตามประกาศทางการ)</span>
-          </button>
+        <div className="px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          {confirmResetHolidays ? (
+            <div className="flex items-center gap-2 bg-amber-50 border border-amber-300 px-3 py-1.5 rounded-lg animate-in fade-in">
+              <span className="text-xs text-amber-900 font-bold">
+                ยืนยันคืนค่าวันหยุดมาตรฐานตามประกาศทางการ?
+              </span>
+              <button
+                type="button"
+                onClick={handleConfirmResetHolidays}
+                className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded text-xs font-bold transition-colors cursor-pointer"
+              >
+                ยืนยันคืนค่า
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmResetHolidays(false)}
+                className="px-2 py-1 text-slate-600 hover:text-slate-800 text-xs font-medium cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmResetHolidays(true)}
+              className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 font-medium hover:underline cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
+              <span>คืนค่าวันหยุดมาตรฐาน (ตามประกาศทางการ)</span>
+            </button>
+          )}
 
           <button
             type="button"
