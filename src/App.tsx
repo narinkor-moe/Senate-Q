@@ -11,6 +11,7 @@ import { PostponeModal } from './components/PostponeModal';
 import { HolidayManagerModal } from './components/HolidayManagerModal';
 import { PrintReportModal } from './components/PrintReportModal';
 import { AskerStatsModal } from './components/AskerStatsModal';
+import { PostponeStatsModal } from './components/PostponeStatsModal';
 import { AskerStatsSection } from './components/AskerStatsSection';
 import { LoginModal } from './components/LoginModal';
 import { computeAskerStats } from './utils/askerStats';
@@ -994,6 +995,7 @@ export default function App() {
 
   // Asker Statistics States & Derived Engine
   const [isAskerStatsModalOpen, setIsAskerStatsModalOpen] = useState(false);
+  const [isPostponeStatsModalOpen, setIsPostponeStatsModalOpen] = useState(false);
   const [showAskerStatsSection, setShowAskerStatsSection] = useState(true);
   const [activeAskerFilter, setActiveAskerFilter] = useState<string>('');
 
@@ -2188,6 +2190,17 @@ export default function App() {
               <BarChart3 className="w-3.5 h-3.5" />
               <span>สถิติผู้ตั้งถามและการจัดสรร</span>
             </button>
+
+            <button
+              type="button"
+              id="btn-sidebar-postpone-stats"
+              onClick={() => setIsPostponeStatsModalOpen(true)}
+              className="w-full py-1.5 px-2.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              title="เปิดดูสถิติการเลื่อนตอบกระทู้ถาม 10 ลำดับแรก เรียงจากจำนวนครั้งที่เลื่อนมากที่สุดไปน้อยสุด"
+            >
+              <Clock className="w-3.5 h-3.5 text-amber-600" />
+              <span>สถิติการเลื่อนตอบกระทู้ถาม</span>
+            </button>
           </div>
 
           {/* Rules Card matching theme */}
@@ -2973,6 +2986,15 @@ export default function App() {
           setIsAskerStatsModalOpen(false);
           setIsPrintModalOpen(true);
         }}
+      />
+
+      {/* Postpone Statistics Modal (สถิติการเลื่อนตอบกระทู้ถาม 10 ลำดับแรก) */}
+      <PostponeStatsModal
+        isOpen={isPostponeStatsModalOpen}
+        onClose={() => setIsPostponeStatsModalOpen(false)}
+        questions={questions}
+        schedules={fullSessionResult.schedules}
+        postponedIds={postponedIds}
       />
 
       {/* Floating Scroll-to-Top Button (มุมล่างขวาของหน้า) */}
