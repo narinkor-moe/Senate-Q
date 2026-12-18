@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { QuestionItem, ScheduledQuestion, UserRole, WeeklySchedule } from './types';
 import { INITIAL_QUESTIONS } from './mockData';
-import { computeWeeklySchedules, auditScheduleCompliance, THAI_PUBLIC_HOLIDAYS, formatThaiDateWithDayOfWeek, formatThaiShortDate, parseThaiOrISODate, isQuestionAnswered, isQuestionWithdrawn } from './scheduler';
+import { computeWeeklySchedules, auditScheduleCompliance, THAI_PUBLIC_HOLIDAYS, formatThaiDateWithDayOfWeek, formatThaiShortDate, parseThaiOrISODate, isQuestionAnswered, isQuestionWithdrawn, getQuestionPostponeCount } from './scheduler';
 import { WeeklySection } from './components/WeeklySection';
 import { QuestionCard } from './components/QuestionCard';
 import { AllQuestionsTable, QuestionStatusCategory } from './components/AllQuestionsTable';
@@ -54,6 +54,7 @@ import {
   BarChart3,
   FileX2,
   X,
+  XCircle,
   Calculator,
   User,
   Lock,
@@ -656,6 +657,12 @@ export default function App() {
   // Filter for unscheduled questions after session closing date
   const [onlyAfterClosingFilter, setOnlyAfterClosingFilter] = useState<boolean>(false);
 
+  // Filter for withdrawn questions ("ขอถอนกระทู้")
+  const [onlyWithdrawnFilter, setOnlyWithdrawnFilter] = useState<boolean>(false);
+
+  // Filter for postponed scheduled questions ("เลื่อนตอบ")
+  const [onlyPostponedFilter, setOnlyPostponedFilter] = useState<boolean>(false);
+
   // Table status category filter (e.g. 'answered' when clicking the answered stats bar)
   const [tableStatusFilter, setTableStatusFilter] = useState<QuestionStatusCategory | undefined>(undefined);
 
@@ -773,6 +780,105 @@ export default function App() {
     };
   }, [fullSessionResult]);
 
+  // All withdrawn questions ("ขอถอนกระทู้"), strictly sorted by submittedOrder (ลำดับที่ยื่น)
+  const withdrawnCardEntries = useMemo(() => {
+    const scheduledLookup = new Map<string, { scheduledItem: ScheduledQuestion; schedule: WeeklySchedule }>();
+    fullSessionResult.schedules.forEach((schedule) => {
+      schedule.questions.forEach((sq) => {
+        scheduledLookup.set(sq.question.id, { scheduledItem: sq, schedule });
+      });
+    });
+
+    const withdrawnQuestions = [...questions]
+      .filter((q) => isQuestionWithdrawn(q))
+      .sort((a, b) => a.submittedOrder - b.submittedOrder);
+
+    return withdrawnQuestions.map((q, idx) => {
+      const found = scheduledLookup.get(q.id);
+      if (found) {
+        return {
+          question: q,
+          scheduledItem: {
+            ...found.scheduledItem,
+            slotNumber: idx + 1,
+          },
+          schedule: found.schedule,
+          isScheduled: true,
+        };
+      }
+
+      return {
+        question: q,
+        scheduledItem: {
+          question: q,
+          slotNumber: idx + 1,
+          isPostponedFromPrevious: false,
+          isPostponedNow: !!q.postponedDate,
+        },
+        schedule: undefined,
+        isScheduled: false,
+      };
+    });
+  }, [questions, fullSessionResult]);
+
+  // All scheduled questions that have postponements, sorted chronologically by scheduled date ("เรียงตามลำดับวันที่ที่ได้รับการบรรจุ")
+  const postponedCardEntries = useMemo(() => {
+    const firstScheduleLookup = new Map<string, WeeklySchedule>();
+    const latestScheduleLookup = new Map<string, { scheduledItem: ScheduledQuestion; schedule: WeeklySchedule }>();
+
+    fullSessionResult.schedules.forEach((schedule) => {
+      schedule.questions.forEach((sq) => {
+        if (!firstScheduleLookup.has(sq.question.id)) {
+          firstScheduleLookup.set(sq.question.id, schedule);
+        }
+        latestScheduleLookup.set(sq.question.id, { scheduledItem: sq, schedule });
+      });
+    });
+
+    const entries = questions
+      .filter((q) => latestScheduleLookup.has(q.id) && getQuestionPostponeCount(q, postponedIds) > 0)
+      .map((q) => {
+        const latest = latestScheduleLookup.get(q.id)!;
+        const first = firstScheduleLookup.get(q.id) || latest.schedule;
+        const explicitIso = q.scheduledDate ? parseThaiOrISODate(q.scheduledDate) : null;
+        const scheduledDateIso = explicitIso || first.date;
+        const scheduledDateThai = explicitIso
+          ? formatThaiDateWithDayOfWeek(explicitIso)
+          : first.thaiDateFormatted;
+        const postponeTimes = getQuestionPostponeCount(q, postponedIds);
+
+        return {
+          question: q,
+          scheduledItem: latest.scheduledItem,
+          schedule: latest.schedule,
+          scheduledDateIso,
+          scheduledDateThai,
+          postponeTimes,
+        };
+      })
+      .sort((a, b) => {
+        const dateCmp = a.scheduledDateIso.localeCompare(b.scheduledDateIso);
+        if (dateCmp !== 0) return dateCmp;
+        return a.question.submittedOrder - b.question.submittedOrder;
+      });
+
+    return entries.map((entry, idx) => ({
+      ...entry,
+      scheduledItem: {
+        ...entry.scheduledItem,
+        slotNumber: idx + 1,
+      },
+    }));
+  }, [questions, fullSessionResult, postponedIds]);
+
+  const scheduledPostponedStats = useMemo(() => {
+    const totalTimes = postponedCardEntries.reduce((sum, entry) => sum + entry.postponeTimes, 0);
+    return {
+      totalTimes,
+      totalQuestions: postponedCardEntries.length,
+    };
+  }, [postponedCardEntries]);
+
   // Filtered schedules if a specific week, agenda type, or education minister filter is selected
   const displayedSchedules = useMemo(() => {
     let list = schedules;
@@ -854,6 +960,9 @@ export default function App() {
       setSelectedWeekFilter('all');
       setAgendaTypeFilter('all');
       setOnlyAfterClosingFilter(false);
+      setOnlyWithdrawnFilter(false);
+      setOnlyPostponedFilter(false);
+      setOnlyEduMinisterFilter(false);
 
       // Check results
       const finalSim = computeWeeklySchedules(questions, postponedIds, startDate, optimalWeeks, holidays, specialMeetings, sessionClosingDate);
@@ -952,6 +1061,8 @@ export default function App() {
     if (!onlyAfterClosingFilter) {
       setOnlyAfterClosingFilter(true);
       setOnlyEduMinisterFilter(false);
+      setOnlyWithdrawnFilter(false);
+      setOnlyPostponedFilter(false);
       setSelectedWeekFilter('all');
       if (mainContentRef.current) {
         mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
@@ -971,6 +1082,8 @@ export default function App() {
     if (!onlyEduMinisterFilter) {
       setOnlyEduMinisterFilter(true);
       setOnlyAfterClosingFilter(false);
+      setOnlyWithdrawnFilter(false);
+      setOnlyPostponedFilter(false);
       setSelectedWeekFilter('all');
       if (mainContentRef.current) {
         mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
@@ -984,6 +1097,48 @@ export default function App() {
       setOnlyEduMinisterFilter(false);
     }
   }, [onlyEduMinisterFilter, eduMinisterCardEntries.length, eduScheduledCount, eduUnscheduledCount]);
+
+  // Handle clicking on Withdrawn questions button ("ขอถอนกระทู้") in Overall Stats
+  const handleToggleWithdrawnFilter = useCallback(() => {
+    if (!onlyWithdrawnFilter) {
+      setOnlyWithdrawnFilter(true);
+      setOnlyEduMinisterFilter(false);
+      setOnlyAfterClosingFilter(false);
+      setOnlyPostponedFilter(false);
+      setSelectedWeekFilter('all');
+      if (mainContentRef.current) {
+        mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      setToastMessage({
+        type: 'info',
+        text: `แสดงการ์ดข้อมูลกระทู้ถามที่ขอถอนทั้งหมด ${withdrawnCardEntries.length} เรื่อง (เรียงตามลำดับที่ยื่น)`,
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+    } else {
+      setOnlyWithdrawnFilter(false);
+    }
+  }, [onlyWithdrawnFilter, withdrawnCardEntries.length]);
+
+  // Handle clicking on Postponed questions button ("ครั้งเลื่อนตอบ") in Overall Stats
+  const handleTogglePostponedFilter = useCallback(() => {
+    if (!onlyPostponedFilter) {
+      setOnlyPostponedFilter(true);
+      setOnlyWithdrawnFilter(false);
+      setOnlyEduMinisterFilter(false);
+      setOnlyAfterClosingFilter(false);
+      setSelectedWeekFilter('all');
+      if (mainContentRef.current) {
+        mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      setToastMessage({
+        type: 'info',
+        text: `แสดงการ์ดกระทู้ถามที่มีการเลื่อนตอบทั้งหมด ${scheduledPostponedStats.totalQuestions} เรื่อง (รวมเลื่อนตอบ ${scheduledPostponedStats.totalTimes} ครั้ง) เรียงตามวันที่ที่ได้รับการบรรจุ`,
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+    } else {
+      setOnlyPostponedFilter(false);
+    }
+  }, [onlyPostponedFilter, scheduledPostponedStats.totalQuestions, scheduledPostponedStats.totalTimes]);
 
   // Add new question handler
   const handleAddQuestion = (newQ: Omit<QuestionItem, 'id'>) => {
@@ -1588,9 +1743,11 @@ export default function App() {
                   setSelectedWeekFilter('all');
                   setOnlyAfterClosingFilter(false);
                   setOnlyEduMinisterFilter(false);
+                  setOnlyWithdrawnFilter(false);
+                  setOnlyPostponedFilter(false);
                 }}
                 className={`text-[11px] font-semibold transition-colors cursor-pointer ${
-                  selectedWeekFilter === 'all' && !onlyAfterClosingFilter && !onlyEduMinisterFilter ? 'text-[#0369a1]' : 'text-slate-400 hover:text-slate-600'
+                  selectedWeekFilter === 'all' && !onlyAfterClosingFilter && !onlyEduMinisterFilter && !onlyWithdrawnFilter && !onlyPostponedFilter ? 'text-[#0369a1]' : 'text-slate-400 hover:text-slate-600'
                 }`}
               >
                 ดูทั้งหมด
@@ -1599,7 +1756,7 @@ export default function App() {
 
             <div className="space-y-1.5">
               {schedules.map((sch, i) => {
-                const isSelected = !onlyAfterClosingFilter && !onlyEduMinisterFilter && selectedWeekFilter === sch.date;
+                const isSelected = !onlyAfterClosingFilter && !onlyEduMinisterFilter && !onlyWithdrawnFilter && !onlyPostponedFilter && selectedWeekFilter === sch.date;
                 const hasPostponed = sch.questions.some((q) => q.isPostponedNow);
                 const isAfterClosing = sessionClosingDate ? sch.date > sessionClosingDate : false;
                 return (
@@ -1610,6 +1767,8 @@ export default function App() {
                       setSelectedWeekFilter(sch.date);
                       setOnlyAfterClosingFilter(false);
                       setOnlyEduMinisterFilter(false);
+                      setOnlyWithdrawnFilter(false);
+                      setOnlyPostponedFilter(false);
                     }}
                     className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                       isSelected
@@ -1783,6 +1942,8 @@ export default function App() {
                 onClick={() => {
                   setOnlyAfterClosingFilter(false);
                   setOnlyEduMinisterFilter(false);
+                  setOnlyWithdrawnFilter(false);
+                  setOnlyPostponedFilter(false);
                   setSelectedWeekFilter('all');
                   setAgendaTypeFilter('all');
                   if (mainContentRef.current) {
@@ -1880,20 +2041,53 @@ export default function App() {
                 </div>
               </button>
 
-              <div
-                className="bg-white p-2 rounded-lg border border-slate-200"
-                title={`สถิติขอเลื่อนตอบรวม ${askerStats.totalPostponeTimes} ครั้ง (จำนวน ${askerStats.totalPostponedQuestions} เรื่อง)`}
+              <button
+                type="button"
+                id="btn-sidebar-postponed-stats"
+                onClick={handleTogglePostponedFilter}
+                className={`p-2 rounded-lg border text-center transition-all cursor-pointer flex flex-col items-center justify-center shadow-2xs ${
+                  onlyPostponedFilter
+                    ? 'bg-amber-600 text-white border-amber-600 shadow-xs font-bold ring-2 ring-amber-300'
+                    : 'bg-amber-50/70 hover:bg-amber-100 border-amber-200 text-amber-950'
+                }`}
+                title={`คลิกเพื่อแสดงการ์ดกระทู้ถามที่ได้รับการบรรจุและมีการเลื่อนตอบทั้งหมด ${scheduledPostponedStats.totalQuestions} เรื่อง (รวมเลื่อนตอบ ${scheduledPostponedStats.totalTimes} ครั้ง) เรียงตามวันที่ที่ได้รับการบรรจุ`}
               >
-                <div className="text-sm font-bold text-amber-600 flex items-center justify-center gap-1">
-                  <span>{askerStats.totalPostponeTimes}</span>
-                  <span className="text-[10px] font-normal text-slate-500">ครั้ง</span>
+                <div className={`text-sm font-bold flex items-center justify-center gap-1 ${
+                  onlyPostponedFilter ? 'text-white' : 'text-amber-600'
+                }`}>
+                  <Clock className={`w-3.5 h-3.5 ${onlyPostponedFilter ? 'text-amber-100' : 'text-amber-500'}`} />
+                  <span>{scheduledPostponedStats.totalTimes}</span>
+                  <span className={`text-[10px] font-normal ${onlyPostponedFilter ? 'text-amber-100' : 'text-slate-500'}`}>ครั้ง</span>
                 </div>
-                <div className="text-[10px] text-slate-500">เลื่อนตอบ ({askerStats.totalPostponedQuestions} เรื่อง)</div>
-              </div>
-              <div className="bg-white p-2 rounded-lg border border-rose-200 bg-rose-50/40">
-                <div className="text-sm font-bold text-rose-600">{askerStats.totalWithdrawnQuestions}</div>
-                <div className="text-[10px] text-rose-700 font-semibold">ขอถอนกระทู้ (เรื่อง)</div>
-              </div>
+                <div className={`text-[10px] font-semibold ${
+                  onlyPostponedFilter ? 'text-amber-100' : 'text-slate-600'
+                }`}>
+                  เลื่อนตอบ ({scheduledPostponedStats.totalQuestions} เรื่อง)
+                </div>
+              </button>
+              <button
+                type="button"
+                id="btn-sidebar-withdrawn-stats"
+                onClick={handleToggleWithdrawnFilter}
+                className={`p-2 rounded-lg border text-center transition-all cursor-pointer flex flex-col items-center justify-center shadow-2xs ${
+                  onlyWithdrawnFilter
+                    ? 'bg-rose-600 text-white border-rose-600 shadow-xs font-bold ring-2 ring-rose-300'
+                    : 'bg-rose-50/70 hover:bg-rose-100 border-rose-200 text-rose-900'
+                }`}
+                title={`คลิกเพื่อแสดงการ์ดข้อมูลกระทู้ถามที่ขอถอนทั้งหมด (${withdrawnCardEntries.length} เรื่อง)`}
+              >
+                <div className={`text-sm font-bold flex items-center justify-center gap-1 ${
+                  onlyWithdrawnFilter ? 'text-white' : 'text-rose-600'
+                }`}>
+                  <XCircle className={`w-3.5 h-3.5 ${onlyWithdrawnFilter ? 'text-rose-100' : 'text-rose-500'}`} />
+                  <span>{askerStats.totalWithdrawnQuestions}</span>
+                </div>
+                <div className={`text-[10px] font-semibold ${
+                  onlyWithdrawnFilter ? 'text-rose-100' : 'text-rose-700'
+                }`}>
+                  ขอถอนกระทู้ (เรื่อง)
+                </div>
+              </button>
               <div className="bg-white p-2 rounded-lg border border-slate-200 col-span-2 flex items-center justify-between px-3">
                 <span className="text-[11px] text-slate-500">เฉลี่ยต่อผู้ตั้งถาม</span>
                 <span className="text-sm font-bold text-emerald-600">
@@ -2239,9 +2433,200 @@ export default function App() {
             </div>
           )}
 
-          {/* Section 1-4: Edu Minister Unified View OR Unscheduled Cards View OR Weekly Schedules & Cards */}
+          {/* Active Withdrawn Questions Filter Banner */}
+          {onlyWithdrawnFilter && (
+            <div className="bg-gradient-to-r from-rose-50 via-red-50 to-rose-50 border border-rose-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+              <div className="flex items-center gap-2.5 text-rose-950 text-xs font-semibold">
+                <div className="w-8 h-8 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
+                  <XCircle className="w-4 h-4 text-white" />
+                </div>
+                <div>
+                  <div className="font-bold text-sm text-rose-950">
+                    กำลังแสดงการ์ดข้อมูลกระทู้ถามที่ขอถอนทั้งหมด (เรียงตามลำดับที่ยื่น)
+                  </div>
+                  <div className="text-[11px] text-rose-800/80">
+                    พบกระทู้ถามที่มีสถานะขอถอน/ถอนกระทู้ทั้งหมด {withdrawnCardEntries.length} เรื่อง
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                id="btn-clear-withdrawn-filter"
+                onClick={() => setOnlyWithdrawnFilter(false)}
+                className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-900 border border-rose-300 rounded-lg text-xs font-bold transition-all cursor-pointer shrink-0 shadow-2xs flex items-center gap-1"
+              >
+                <X className="w-3.5 h-3.5 text-rose-700" />
+                <span>แสดงทุกระเบียบวาระ (ล้างตัวกรอง)</span>
+              </button>
+            </div>
+          )}
+
+          {/* Active Postponed Questions Filter Banner */}
+          {onlyPostponedFilter && (
+            <div className="bg-gradient-to-r from-amber-50 via-orange-50 to-amber-50 border border-amber-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+              <div className="flex items-center gap-2.5 text-amber-950 text-xs font-semibold">
+                <div className="w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
+                  <Clock className="w-4 h-4 text-white" />
+                </div>
+                <div>
+                  <div className="font-bold text-sm text-amber-950">
+                    กำลังแสดงการ์ดกระทู้ถามที่มีการเลื่อนตอบทั้งหมด (เรียงตามวันที่ที่ได้รับการบรรจุ)
+                  </div>
+                  <div className="text-[11px] text-amber-800/80">
+                    กระทู้ที่ได้รับการบรรจุและมีการเลื่อนตอบ {scheduledPostponedStats.totalQuestions} เรื่อง &bull; รวมเลื่อนตอบทั้งหมด {scheduledPostponedStats.totalTimes} ครั้ง
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                id="btn-clear-postponed-filter"
+                onClick={() => setOnlyPostponedFilter(false)}
+                className="px-3 py-1.5 bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 rounded-lg text-xs font-bold transition-all cursor-pointer shrink-0 shadow-2xs flex items-center gap-1"
+              >
+                <X className="w-3.5 h-3.5 text-amber-700" />
+                <span>แสดงทุกระเบียบวาระ (ล้างตัวกรอง)</span>
+              </button>
+            </div>
+          )}
+
+          {/* Section 1-4: Postponed Cards View OR Withdrawn Cards View OR Edu Minister Unified View OR Unscheduled Cards View OR Weekly Schedules & Cards */}
           <div className="space-y-6">
-            {onlyEduMinisterFilter ? (
+            {onlyPostponedFilter ? (
+              postponedCardEntries.length === 0 ? (
+                <div className="text-center py-12 bg-white rounded-xl border border-amber-200 p-6 shadow-2xs">
+                  <div className="w-12 h-12 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center mx-auto mb-3">
+                    <Clock className="w-6 h-6" />
+                  </div>
+                  <p className="text-slate-800 font-bold text-sm">
+                    ไม่พบกระทู้ถามที่มีการเลื่อนตอบ
+                  </p>
+                  <p className="text-slate-500 text-xs mt-1">
+                    ยังไม่มีรายการกระทู้ถามที่ได้รับการบรรจุและขอเลื่อนวันตอบในระบบ
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyPostponedFilter(false)}
+                    className="mt-3 px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                  >
+                    กลับไปแสดงทุกระเบียบวาระ
+                  </button>
+                </div>
+              ) : (
+                <section
+                  id="postponed-all-cards-section"
+                  className="rounded-xl shadow-sm border border-amber-300 bg-white overflow-hidden"
+                >
+                  <div className="px-6 py-4 border-b border-amber-200 bg-gradient-to-r from-amber-50/95 via-orange-50/50 to-slate-50 flex flex-wrap justify-between items-center gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-amber-600 text-white flex items-center justify-center font-bold text-xs shadow-xs shrink-0">
+                        <Clock className="w-5 h-5 text-white" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="font-bold text-lg text-slate-800 tracking-tight">
+                            กระทู้ถามที่มีการเลื่อนตอบ (ทั้งหมด)
+                          </h3>
+                          <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                            เรียงตามวันที่ได้รับการบรรจุ • {scheduledPostponedStats.totalQuestions} เรื่อง
+                          </span>
+                          <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-orange-100 text-orange-900 border border-orange-300">
+                            รวมเลื่อนตอบ {scheduledPostponedStats.totalTimes} ครั้ง
+                          </span>
+                        </div>
+                        <p className="text-slate-600 text-xs mt-0.5">
+                          แสดงการ์ดข้อมูลกระทู้ถามที่ได้รับการบรรจุและมีการขอเลื่อนตอบทั้งหมด เรียงลำดับตามวันที่ที่ได้รับการบรรจุในระเบียบวาระจากวันที่แรกไปล่าสุด
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-6">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-2">
+                      {postponedCardEntries.map((entry) => (
+                        <QuestionCard
+                          key={entry.question.id}
+                          scheduledItem={entry.scheduledItem}
+                          onOpenPostponeModal={handleOpenPostponeModal}
+                          isAdmin={userRole === 'admin'}
+                          meetingDate={entry.scheduledDateIso}
+                          meetingThaiDate={entry.scheduledDateThai}
+                          isSpecialMeeting={entry.schedule?.isSpecialMeeting}
+                          specialMeetingReason={entry.schedule?.specialMeetingReason}
+                          specialMeetings={specialMeetings}
+                          showMeetingDateBadge={true}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )
+            ) : onlyWithdrawnFilter ? (
+              withdrawnCardEntries.length === 0 ? (
+                <div className="text-center py-12 bg-white rounded-xl border border-rose-200 p-6 shadow-2xs">
+                  <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-3">
+                    <XCircle className="w-6 h-6" />
+                  </div>
+                  <p className="text-slate-800 font-bold text-sm">
+                    ไม่พบกระทู้ถามที่ขอถอน
+                  </p>
+                  <p className="text-slate-500 text-xs mt-1">
+                    ยังไม่มีรายการกระทู้ถามที่มีสถานะขอถอนกระทู้ในระบบ
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyWithdrawnFilter(false)}
+                    className="mt-3 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                  >
+                    กลับไปแสดงทุกระเบียบวาระ
+                  </button>
+                </div>
+              ) : (
+                <section
+                  id="withdrawn-all-cards-section"
+                  className="rounded-xl shadow-sm border border-rose-300 bg-white overflow-hidden"
+                >
+                  <div className="px-6 py-4 border-b border-rose-200 bg-gradient-to-r from-rose-50/95 via-red-50/50 to-slate-50 flex flex-wrap justify-between items-center gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-rose-600 text-white flex items-center justify-center font-bold text-xs shadow-xs shrink-0">
+                        <XCircle className="w-5 h-5 text-white" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="font-bold text-lg text-slate-800 tracking-tight">
+                            กระทู้ถามที่ขอถอน (ทั้งหมด)
+                          </h3>
+                          <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-300">
+                            เรียงตามลำดับที่ยื่น • {withdrawnCardEntries.length} เรื่อง
+                          </span>
+                        </div>
+                        <p className="text-slate-600 text-xs mt-0.5">
+                          แสดงการ์ดข้อมูลกระทู้ถามที่มีสถานะขอถอนกระทู้ทั้งหมด พร้อมรายละเอียดวาระและประวัติการเลื่อนตอบ (ถ้ามี) เรียงตามลำดับที่ยื่นจากน้อยไปมาก
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-6">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-2">
+                      {withdrawnCardEntries.map((entry) => (
+                        <QuestionCard
+                          key={entry.question.id}
+                          scheduledItem={entry.scheduledItem}
+                          onOpenPostponeModal={handleOpenPostponeModal}
+                          isAdmin={userRole === 'admin'}
+                          meetingDate={entry.schedule?.date}
+                          meetingThaiDate={entry.schedule?.thaiDateFormatted}
+                          isSpecialMeeting={entry.schedule?.isSpecialMeeting}
+                          specialMeetingReason={entry.schedule?.specialMeetingReason}
+                          specialMeetings={specialMeetings}
+                          showMeetingDateBadge={entry.isScheduled}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )
+            ) : onlyEduMinisterFilter ? (
               eduMinisterCardEntries.length === 0 ? (
                 <div className="text-center py-12 bg-white rounded-xl border border-indigo-200 p-6 shadow-2xs">
                   <div className="w-12 h-12 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-3">
@@ -2401,6 +2786,8 @@ export default function App() {
                   onClick={() => {
                     setOnlyEduMinisterFilter(false);
                     setOnlyAfterClosingFilter(false);
+                    setOnlyWithdrawnFilter(false);
+                    setOnlyPostponedFilter(false);
                     setSelectedWeekFilter('all');
                     setAgendaTypeFilter('all');
                   }}
@@ -2437,7 +2824,7 @@ export default function App() {
           </div>
 
           {/* Remaining Questions Banner */}
-          {!onlyAfterClosingFilter && !onlyEduMinisterFilter && remainingQuestions.length > 0 && (
+          {!onlyAfterClosingFilter && !onlyEduMinisterFilter && !onlyWithdrawnFilter && !onlyPostponedFilter && remainingQuestions.length > 0 && (
             <div className="bg-amber-50 rounded-xl p-4 border border-amber-200 shadow-2xs text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Info className="w-4 h-4 text-amber-600 shrink-0" />
