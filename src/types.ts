@@ -41,7 +41,7 @@ export interface ScheduledQuestion {
   postponeRound?: number; // รอบการเลื่อนตอบ (1, 2, 3, 4, 5, 6, 7, 8)
   nextPostponedDate?: string; // วันที่เลื่อนต่อไปในรอบนี้ (เช่น จากคอลัมน์ E, F, G, H, I, J, K)
   postponeColLetter?: string; // ตัวอักษรคอลัมน์ใน Google Sheet เช่น 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'
-  projectionType?: 'official_agenda' | 'postponed_priority' | 'projected_regular'; // ประเภทการบรรจุ
+  projectionType?: 'official_agenda' | 'postponed_priority' | 'projected_regular' | 'unscheduled_after_closing' | 'unscheduled'; // ประเภทการบรรจุ
   rescheduledToDate?: string; // วันที่นัดประชุมใหม่กรณีวันจันทร์เดิมงดประชุม
 }
 

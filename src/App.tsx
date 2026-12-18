@@ -1,8 +1,9 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { QuestionItem, UserRole } from './types';
+import { QuestionItem, ScheduledQuestion, UserRole, WeeklySchedule } from './types';
 import { INITIAL_QUESTIONS } from './mockData';
-import { computeWeeklySchedules, auditScheduleCompliance, THAI_PUBLIC_HOLIDAYS, formatThaiDateWithDayOfWeek, formatThaiShortDate, parseThaiOrISODate } from './scheduler';
+import { computeWeeklySchedules, auditScheduleCompliance, THAI_PUBLIC_HOLIDAYS, formatThaiDateWithDayOfWeek, formatThaiShortDate, parseThaiOrISODate, isQuestionAnswered, isQuestionWithdrawn } from './scheduler';
 import { WeeklySection } from './components/WeeklySection';
+import { QuestionCard } from './components/QuestionCard';
 import { AllQuestionsTable, QuestionStatusCategory } from './components/AllQuestionsTable';
 import { RuleComplianceBanner } from './components/RuleComplianceBanner';
 import { GoogleSheetsImport } from './components/GoogleSheetsImport';
@@ -227,7 +228,7 @@ export default function App() {
 
   // 7. Configuration for starting Monday date (Default: 31 สิงหาคม 2569 / 2026-08-31)
   const [startDate, setStartDate] = useState<string>('2026-08-31');
-  const [maxWeeks, setMaxWeeks] = useState<number>(10);
+  const [maxWeeks, setMaxWeeks] = useState<number>(12);
   const [selectedWeekFilter, setSelectedWeekFilter] = useState<string | 'all'>('all');
 
   // Session closing date state (Default: 30 ตุลาคม 2569 / 2026-10-30, persisted to localStorage)
@@ -636,15 +637,15 @@ export default function App() {
     }
   };
 
-  // Compute Weekly Schedules using Core Algorithm with custom/configured holidays and special meetings
+  // Compute Weekly Schedules using Core Algorithm with custom/configured holidays, special meetings, and sessionClosingDate
   const { schedules, remainingQuestions, skippedHolidays } = useMemo(() => {
-    return computeWeeklySchedules(questions, postponedIds, startDate, maxWeeks, holidays, specialMeetings);
-  }, [questions, postponedIds, startDate, maxWeeks, holidays, specialMeetings]);
+    return computeWeeklySchedules(questions, postponedIds, startDate, maxWeeks, holidays, specialMeetings, sessionClosingDate);
+  }, [questions, postponedIds, startDate, maxWeeks, holidays, specialMeetings, sessionClosingDate]);
 
   // Run parliamentary compliance audit on all generated schedules
   const complianceAudit = useMemo(() => {
-    return auditScheduleCompliance(schedules, questions);
-  }, [schedules, questions]);
+    return auditScheduleCompliance(schedules, questions, sessionClosingDate);
+  }, [schedules, questions, sessionClosingDate]);
 
   // Agenda filter: show all, only official, or only projected schedules
   const [agendaTypeFilter, setAgendaTypeFilter] = useState<'all' | 'official' | 'projected'>('all');
@@ -652,7 +653,7 @@ export default function App() {
   // One-click quick filter for questions asked to the Minister of Education (Option 4)
   const [onlyEduMinisterFilter, setOnlyEduMinisterFilter] = useState<boolean>(false);
 
-  // Filter for questions/agendas after session closing date
+  // Filter for unscheduled questions after session closing date
   const [onlyAfterClosingFilter, setOnlyAfterClosingFilter] = useState<boolean>(false);
 
   // Table status category filter (e.g. 'answered' when clicking the answered stats bar)
@@ -663,21 +664,116 @@ export default function App() {
     return questions.filter((q) => q.minister?.includes('ศึกษาธิการ')).length;
   }, [questions]);
 
-  // Full projection to know exact scheduled dates for all questions
-  const fullSimulationSchedules = useMemo(() => {
-    return computeWeeklySchedules(questions, postponedIds, startDate, 50, holidays, specialMeetings).schedules;
-  }, [questions, postponedIds, startDate, holidays, specialMeetings]);
+  // Full session simulation up to sessionClosingDate (plus official weeks) to identify all scheduled vs unscheduled questions
+  const fullSessionResult = useMemo(() => {
+    return computeWeeklySchedules(questions, postponedIds, startDate, 50, holidays, specialMeetings, sessionClosingDate);
+  }, [questions, postponedIds, startDate, holidays, specialMeetings, sessionClosingDate]);
 
-  // Questions scheduled on meeting dates after the session closing date
-  const questionsAfterClosing = useMemo(() => {
+  // All Education Minister questions (both scheduled & unscheduled), strictly sorted by submittedOrder (ลำดับที่ยื่น)
+  const eduMinisterCardEntries = useMemo(() => {
+    const scheduledLookup = new Map<string, { scheduledItem: ScheduledQuestion; schedule: WeeklySchedule }>();
+    fullSessionResult.schedules.forEach((schedule) => {
+      schedule.questions.forEach((sq) => {
+        // Keep the latest occurrence in the schedule (e.g. if postponed from an earlier week)
+        scheduledLookup.set(sq.question.id, { scheduledItem: sq, schedule });
+      });
+    });
+
+    const eduQuestions = [...questions]
+      .filter((q) => q.minister?.includes('ศึกษาธิการ'))
+      .sort((a, b) => a.submittedOrder - b.submittedOrder);
+
+    return eduQuestions.map((q, idx) => {
+      const found = scheduledLookup.get(q.id);
+      if (found) {
+        return {
+          question: q,
+          scheduledItem: {
+            ...found.scheduledItem,
+            slotNumber: idx + 1,
+          },
+          schedule: found.schedule,
+          isScheduled: true,
+        };
+      }
+
+      return {
+        question: q,
+        scheduledItem: {
+          question: q,
+          slotNumber: idx + 1,
+          isPostponedFromPrevious: false,
+          isPostponedNow: !!q.postponedDate,
+          projectionType: sessionClosingDate ? ('unscheduled_after_closing' as const) : ('unscheduled' as const),
+        },
+        schedule: undefined,
+        isScheduled: false,
+      };
+    });
+  }, [questions, fullSessionResult, sessionClosingDate]);
+
+  const eduScheduledCount = useMemo(
+    () => eduMinisterCardEntries.filter((e) => e.isScheduled).length,
+    [eduMinisterCardEntries]
+  );
+
+  const eduUnscheduledCount = useMemo(
+    () => eduMinisterCardEntries.filter((e) => !e.isScheduled).length,
+    [eduMinisterCardEntries]
+  );
+
+  // Unscheduled questions after the session closing date, strictly sorted by submittedOrder (ลำดับที่ยื่น)
+  const unscheduledAfterClosingQuestions = useMemo(() => {
     if (!sessionClosingDate) return [];
-    const afterClosingWeeks = fullSimulationSchedules.filter((s) => s.date > sessionClosingDate && !s.isCancelledMeeting);
-    return afterClosingWeeks.flatMap((s) => s.questions);
-  }, [sessionClosingDate, fullSimulationSchedules]);
+    const scheduledIds = new Set<string>();
+    fullSessionResult.schedules.forEach((s) => {
+      s.questions.forEach((sq) => {
+        scheduledIds.add(sq.question.id);
+      });
+    });
 
-  const questionsAfterClosingCount = questionsAfterClosing.length;
+    return [...questions]
+      .filter((q) => {
+        if (scheduledIds.has(q.id)) return false;
+        if (isQuestionAnswered(q)) return false;
+        if (isQuestionWithdrawn(q)) return false;
+        return true;
+      })
+      .sort((a, b) => a.submittedOrder - b.submittedOrder);
+  }, [sessionClosingDate, fullSessionResult, questions]);
 
-  // Filtered schedules if a specific week, agenda type, education minister, or after-closing filter is selected
+  const displayedUnscheduledQuestions = useMemo(() => {
+    return unscheduledAfterClosingQuestions;
+  }, [unscheduledAfterClosingQuestions]);
+
+  const questionsAfterClosingCount = unscheduledAfterClosingQuestions.length;
+
+  // Statistics for scheduled questions (กระทู้ถามที่ได้รับการบรรจุ)
+  const scheduledStats = useMemo(() => {
+    const officialIds = new Set<string>();
+    const allScheduledIds = new Set<string>();
+
+    fullSessionResult.schedules.forEach((s) => {
+      s.questions.forEach((sq) => {
+        allScheduledIds.add(sq.question.id);
+        if (s.scheduleType === 'official') {
+          officialIds.add(sq.question.id);
+        }
+      });
+    });
+
+    const totalScheduledCount = allScheduledIds.size;
+    const officialCount = officialIds.size;
+    const projectedCount = Math.max(0, totalScheduledCount - officialCount);
+
+    return {
+      totalScheduledCount,
+      officialCount,
+      projectedCount,
+    };
+  }, [fullSessionResult]);
+
+  // Filtered schedules if a specific week, agenda type, or education minister filter is selected
   const displayedSchedules = useMemo(() => {
     let list = schedules;
     if (agendaTypeFilter !== 'all') {
@@ -694,11 +790,8 @@ export default function App() {
         }))
         .filter((s) => s.questions.length > 0);
     }
-    if (onlyAfterClosingFilter && sessionClosingDate) {
-      list = list.filter((s) => s.date > sessionClosingDate);
-    }
     return list;
-  }, [schedules, selectedWeekFilter, agendaTypeFilter, onlyEduMinisterFilter, onlyAfterClosingFilter, sessionClosingDate]);
+  }, [schedules, selectedWeekFilter, agendaTypeFilter, onlyEduMinisterFilter]);
 
   // Compute session duration and weeks within session
   const sessionDurationInfo = useMemo(() => {
@@ -730,14 +823,20 @@ export default function App() {
     setIsCalculatingAll(true);
 
     try {
-      // Determine the minimum number of weeks required so that all questions are scheduled
-      let optimalWeeks = Math.max(maxWeeks, 4);
+      const fullRes = computeWeeklySchedules(questions, postponedIds, startDate, 60, holidays, specialMeetings, sessionClosingDate);
+      let optimalWeeks = Math.max(maxWeeks, 6);
       let found = false;
 
-      // Iteratively simulate schedule computation to find required week capacity
+      // Iteratively find the minimum weeks needed to match full session / full question coverage
       for (let testW = 4; testW <= 60; testW++) {
-        const testRes = computeWeeklySchedules(questions, postponedIds, startDate, testW, holidays, specialMeetings);
-        if (testRes.remainingQuestions.length === 0) {
+        const testRes = computeWeeklySchedules(questions, postponedIds, startDate, testW, holidays, specialMeetings, sessionClosingDate);
+        const reachedAllQuestions = testRes.remainingQuestions.length === 0;
+        const reachedFullSession =
+          !!sessionClosingDate &&
+          testRes.schedules.length >= fullRes.schedules.length &&
+          testRes.remainingQuestions.length === fullRes.remainingQuestions.length;
+
+        if (reachedAllQuestions || reachedFullSession) {
           optimalWeeks = testW;
           found = true;
           break;
@@ -754,9 +853,10 @@ export default function App() {
       setMaxWeeks(optimalWeeks);
       setSelectedWeekFilter('all');
       setAgendaTypeFilter('all');
+      setOnlyAfterClosingFilter(false);
 
       // Check results
-      const finalSim = computeWeeklySchedules(questions, postponedIds, startDate, optimalWeeks, holidays, specialMeetings);
+      const finalSim = computeWeeklySchedules(questions, postponedIds, startDate, optimalWeeks, holidays, specialMeetings, sessionClosingDate);
       const totalScheduled = finalSim.schedules.reduce((sum, s) => sum + s.questions.length, 0);
       const remainingCount = finalSim.remainingQuestions.length;
 
@@ -765,8 +865,10 @@ export default function App() {
         setToastMessage({
           type: 'success',
           text: remainingCount === 0
-            ? `คำนวณวาระทั้งหมดสำเร็จ! จัดสรรกระทู้ถามครบทั้ง ${optimalWeeks} สัปดาห์ (${totalScheduled} เรื่อง ครบ 100% ไม่มีตกค้าง)`
-            : `คำนวณวาระทั้งหมดแล้ว: จัดสรรไปแล้ว ${optimalWeeks} สัปดาห์ (${totalScheduled} เรื่อง, ยังคงเหลือ ${remainingCount} เรื่อง)`,
+            ? `คำนวณวาระทั้งหมดสำเร็จ! จัดสรรกระทู้ถามครบทั้ง ${finalSim.schedules.length} สัปดาห์ (${totalScheduled} เรื่อง ครบ 100% ไม่มีตกค้าง)`
+            : sessionClosingDate
+            ? `คำนวณวาระถึงวันปิดสมัยประชุม (${formatThaiShortDate(sessionClosingDate)}) สำเร็จ! บรรจุแล้ว ${totalScheduled} เรื่อง (เหลือไม่ได้บรรจุ ${remainingCount} เรื่อง ไม่คาดการณ์หลังปิดสมัย)`
+            : `คำนวณวาระทั้งหมดแล้ว: จัดสรรไปแล้ว ${finalSim.schedules.length} สัปดาห์ (${totalScheduled} เรื่อง, ยังคงเหลือ ${remainingCount} เรื่อง)`,
         });
         setTimeout(() => setToastMessage(null), 4500);
       }, 350);
@@ -779,7 +881,7 @@ export default function App() {
       });
       setTimeout(() => setToastMessage(null), 4000);
     }
-  }, [questions, postponedIds, startDate, maxWeeks, holidays, specialMeetings]);
+  }, [questions, postponedIds, startDate, maxWeeks, holidays, specialMeetings, sessionClosingDate]);
 
   // Asker Statistics States & Derived Engine
   const [isAskerStatsModalOpen, setIsAskerStatsModalOpen] = useState(false);
@@ -836,7 +938,7 @@ export default function App() {
     handleJumpToQuestionsTable();
   };
 
-  // Handle clicking on after-session-closing questions stat bar in the sidebar
+  // Handle clicking on after-session-closing questions button in the sidebar or quick bar
   const handleToggleAfterClosingFilter = useCallback(() => {
     if (!sessionClosingDate) {
       setToastMessage({
@@ -848,30 +950,40 @@ export default function App() {
     }
 
     if (!onlyAfterClosingFilter) {
-      // Ensure maxWeeks is large enough to show after-closing weeks
-      const hasAfterInCurrent = schedules.some((s) => s.date > sessionClosingDate);
-      if (!hasAfterInCurrent && questionsAfterClosingCount > 0) {
-        let requiredW = 12;
-        for (let w = 6; w <= 50; w++) {
-          const sim = computeWeeklySchedules(questions, postponedIds, startDate, w, holidays, specialMeetings);
-          if (sim.schedules.some((s) => s.date > sessionClosingDate)) {
-            requiredW = Math.max(w + 2, 12);
-            break;
-          }
-        }
-        setMaxWeeks(requiredW);
-      }
       setOnlyAfterClosingFilter(true);
+      setOnlyEduMinisterFilter(false);
       setSelectedWeekFilter('all');
+      if (mainContentRef.current) {
+        mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      }
       setToastMessage({
         type: 'info',
-        text: `แสดงเฉพาะระเบียบวาระหลังวันปิดสมัยประชุม (${formatThaiDateWithDayOfWeek(sessionClosingDate)}) รวม ${questionsAfterClosingCount} เรื่อง`,
+        text: `แสดงการ์ดกระทู้ถามที่ไม่ได้บรรจุหลังวันปิดสมัยประชุม (${formatThaiDateWithDayOfWeek(sessionClosingDate)}) เรียงตามลำดับที่ยื่น รวม ${questionsAfterClosingCount} เรื่อง`,
       });
-      setTimeout(() => setToastMessage(null), 3500);
+      setTimeout(() => setToastMessage(null), 4000);
     } else {
       setOnlyAfterClosingFilter(false);
     }
-  }, [sessionClosingDate, onlyAfterClosingFilter, schedules, questionsAfterClosingCount, questions, postponedIds, startDate, holidays, specialMeetings]);
+  }, [sessionClosingDate, onlyAfterClosingFilter, questionsAfterClosingCount]);
+
+  // Handle clicking on Education Minister questions button ("ถาม รมว.ศึกษาธิการ" / "เฉพาะ รมว.ศธ.")
+  const handleToggleEduMinisterFilter = useCallback(() => {
+    if (!onlyEduMinisterFilter) {
+      setOnlyEduMinisterFilter(true);
+      setOnlyAfterClosingFilter(false);
+      setSelectedWeekFilter('all');
+      if (mainContentRef.current) {
+        mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      setToastMessage({
+        type: 'info',
+        text: `แสดงการ์ดกระทู้ถาม รมว.ศึกษาธิการ ทั้งหมด ${eduMinisterCardEntries.length} เรื่อง (บรรจุ ${eduScheduledCount} เรื่อง • ไม่ได้บรรจุ ${eduUnscheduledCount} เรื่อง) เรียงตามลำดับที่ยื่น`,
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+    } else {
+      setOnlyEduMinisterFilter(false);
+    }
+  }, [onlyEduMinisterFilter, eduMinisterCardEntries.length, eduScheduledCount, eduUnscheduledCount]);
 
   // Add new question handler
   const handleAddQuestion = (newQ: Omit<QuestionItem, 'id'>) => {
@@ -1472,9 +1584,13 @@ export default function App() {
               </span>
               <button
                 type="button"
-                onClick={() => setSelectedWeekFilter('all')}
+                onClick={() => {
+                  setSelectedWeekFilter('all');
+                  setOnlyAfterClosingFilter(false);
+                  setOnlyEduMinisterFilter(false);
+                }}
                 className={`text-[11px] font-semibold transition-colors cursor-pointer ${
-                  selectedWeekFilter === 'all' ? 'text-[#0369a1]' : 'text-slate-400 hover:text-slate-600'
+                  selectedWeekFilter === 'all' && !onlyAfterClosingFilter && !onlyEduMinisterFilter ? 'text-[#0369a1]' : 'text-slate-400 hover:text-slate-600'
                 }`}
               >
                 ดูทั้งหมด
@@ -1483,14 +1599,18 @@ export default function App() {
 
             <div className="space-y-1.5">
               {schedules.map((sch, i) => {
-                const isSelected = selectedWeekFilter === sch.date;
+                const isSelected = !onlyAfterClosingFilter && !onlyEduMinisterFilter && selectedWeekFilter === sch.date;
                 const hasPostponed = sch.questions.some((q) => q.isPostponedNow);
                 const isAfterClosing = sessionClosingDate ? sch.date > sessionClosingDate : false;
                 return (
                   <button
                     key={sch.date}
                     type="button"
-                    onClick={() => setSelectedWeekFilter(sch.date)}
+                    onClick={() => {
+                      setSelectedWeekFilter(sch.date);
+                      setOnlyAfterClosingFilter(false);
+                      setOnlyEduMinisterFilter(false);
+                    }}
                     className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                       isSelected
                         ? 'bg-[#0369a1] text-white shadow-xs'
@@ -1656,6 +1776,55 @@ export default function App() {
                 <div className="text-[10px] text-slate-500">ผู้ตั้งถาม (ท่าน)</div>
               </div>
 
+              {/* แถบสถิติจำนวนกระทู้ถามที่ได้รับการบรรจุ (อยู่เหนือปุ่มกระทู้ถามที่ตอบแล้ว) */}
+              <button
+                type="button"
+                id="btn-sidebar-scheduled-stats"
+                onClick={() => {
+                  setOnlyAfterClosingFilter(false);
+                  setOnlyEduMinisterFilter(false);
+                  setSelectedWeekFilter('all');
+                  setAgendaTypeFilter('all');
+                  if (mainContentRef.current) {
+                    mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+                  }
+                  setToastMessage({
+                    type: 'info',
+                    text: `กระทู้ถามที่ได้รับการบรรจุทั้งหมด ${scheduledStats.totalScheduledCount} เรื่อง (วาระทางการ ${scheduledStats.officialCount} เรื่อง${
+                      scheduledStats.projectedCount > 0 ? ` • คาดการณ์ล่วงหน้า ${scheduledStats.projectedCount} เรื่อง` : ''
+                    })`,
+                  });
+                  setTimeout(() => setToastMessage(null), 4000);
+                }}
+                className="p-2.5 rounded-lg border text-left transition-all cursor-pointer col-span-2 flex items-center justify-between shadow-2xs group bg-sky-50/90 hover:bg-sky-100 border-sky-300 text-sky-950 font-medium"
+                title={`กระทู้ถามที่ได้รับการบรรจุทั้งหมด ${scheduledStats.totalScheduledCount} เรื่อง (วาระทางการ ${scheduledStats.officialCount} เรื่อง${
+                  scheduledStats.projectedCount > 0 ? ` • คาดการณ์ ${scheduledStats.projectedCount} เรื่อง` : ''
+                })`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-colors shadow-2xs bg-[#0369a1] text-white group-hover:bg-[#075985]">
+                    <CalendarCheck className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <span className="text-[11px] font-bold block leading-tight">
+                      กระทู้ถามที่ได้รับการบรรจุ
+                    </span>
+                    <span className="text-[9.5px] block text-sky-700">
+                      วาระทางการ {scheduledStats.officialCount} เรื่อง
+                      {scheduledStats.projectedCount > 0 ? ` • คาดการณ์ ${scheduledStats.projectedCount} เรื่อง` : ''}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-baseline gap-1 shrink-0">
+                  <span className="text-base font-black text-[#0369a1]">
+                    {scheduledStats.totalScheduledCount}
+                  </span>
+                  <span className="text-[10px] font-bold text-sky-800">
+                    เรื่อง
+                  </span>
+                </div>
+              </button>
+
               {/* แถบสถิติจำนวนกระทู้ถามที่ตอบแล้ว */}
               <button
                 type="button"
@@ -1735,13 +1904,13 @@ export default function App() {
               <button
                 type="button"
                 id="btn-sidebar-edu-filter"
-                onClick={() => setOnlyEduMinisterFilter((prev) => !prev)}
+                onClick={handleToggleEduMinisterFilter}
                 className={`p-2 rounded-lg border text-left transition-all cursor-pointer col-span-2 flex items-center justify-between ${
                   onlyEduMinisterFilter
                     ? 'bg-indigo-700 text-white border-indigo-700 shadow-2xs font-bold'
                     : 'bg-indigo-50/80 hover:bg-indigo-100 border-indigo-200 text-indigo-950 font-medium'
                 }`}
-                title="คลิกเพื่อกรองเฉพาะกระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ"
+                title="คลิกเพื่อแสดงการ์ดกระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ ทั้งหมด (ทั้งที่บรรจุและไม่ได้บรรจุ เรียงตามลำดับที่ยื่น)"
               >
                 <span className="text-[11px] flex items-center gap-1.5">
                   <GraduationCap className={`w-3.5 h-3.5 ${onlyEduMinisterFilter ? 'text-amber-300' : 'text-indigo-700'}`} />
@@ -1766,7 +1935,7 @@ export default function App() {
                 }`}
                 title={
                   sessionClosingDate
-                    ? `คลิกเพื่อกรองแสดงเฉพาะระเบียบวาระหลังวันปิดสมัยประชุม (${formatThaiDateWithDayOfWeek(sessionClosingDate)}) จำนวน ${questionsAfterClosingCount} เรื่อง`
+                    ? `คลิกเพื่อแสดงการ์ดกระทู้ถามที่ไม่ได้บรรจุหลังวันปิดสมัยประชุม (${formatThaiDateWithDayOfWeek(sessionClosingDate)}) เรียงตามลำดับที่ยื่น จำนวน ${questionsAfterClosingCount} เรื่อง`
                     : 'ยังไม่ได้ระบุวันปิดสมัยประชุม'
                 }
               >
@@ -1792,7 +1961,7 @@ export default function App() {
                       }`}
                     >
                       {sessionClosingDate
-                        ? `หลัง ${formatThaiShortDate(sessionClosingDate)}`
+                        ? `ไม่ได้บรรจุ • หลัง ${formatThaiShortDate(sessionClosingDate)}`
                         : 'ยังไม่กำหนดวันปิดสมัย'}
                     </span>
                   </div>
@@ -1923,13 +2092,13 @@ export default function App() {
               <button
                 type="button"
                 id="btn-filter-edu-minister"
-                onClick={() => setOnlyEduMinisterFilter((prev) => !prev)}
+                onClick={handleToggleEduMinisterFilter}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer shadow-2xs ${
                   onlyEduMinisterFilter
                     ? 'bg-indigo-700 text-white ring-2 ring-indigo-400'
                     : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-950 border border-indigo-200'
                 }`}
-                title="คลิกเพื่อกรองแสดงเฉพาะระเบียบวาระและกระทู้ที่ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ"
+                title="คลิกเพื่อแสดงการ์ดกระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ ทั้งหมด (ทั้งที่บรรจุและไม่ได้บรรจุ เรียงตามลำดับที่ยื่น)"
               >
                 <GraduationCap className={`w-3.5 h-3.5 ${onlyEduMinisterFilter ? 'text-amber-300' : 'text-indigo-700'}`} />
                 <span>เฉพาะ รมว.ศธ.</span>
@@ -1951,7 +2120,7 @@ export default function App() {
                       ? 'bg-amber-600 text-white border border-amber-600 shadow-xs'
                       : 'bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-200'
                   }`}
-                  title="คลิกเพื่อกรองแสดงเฉพาะระเบียบวาระหลังวันปิดสมัยประชุม"
+                  title="คลิกเพื่อแสดงการ์ดกระทู้ถามที่ไม่ได้บรรจุหลังวันปิดสมัยประชุม (เรียงตามลำดับที่ยื่น)"
                 >
                   <CalendarOff className={`w-3.5 h-3.5 ${onlyAfterClosingFilter ? 'text-amber-200' : 'text-amber-600'}`} />
                   <span>หลังปิดสมัย</span>
@@ -2023,10 +2192,10 @@ export default function App() {
                 </div>
                 <div>
                   <div className="font-bold text-sm text-indigo-950">
-                    กำลังแสดงเฉพาะกระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ
+                    กำลังแสดงการ์ดกระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ ทั้งหมด (เรียงตามลำดับที่ยื่น)
                   </div>
                   <div className="text-[11px] text-indigo-800/80">
-                    พบทั้งหมด {eduQuestionsCount} เรื่อง ใน {displayedSchedules.length} สัปดาห์ระเบียบวาระ
+                    พบทั้งหมด {eduMinisterCardEntries.length} เรื่อง (บรรจุในวาระ/คาดการณ์ {eduScheduledCount} เรื่อง &bull; ยังไม่ได้บรรจุ {eduUnscheduledCount} เรื่อง)
                   </div>
                 </div>
               </div>
@@ -2051,10 +2220,10 @@ export default function App() {
                 </div>
                 <div>
                   <div className="font-bold text-sm text-amber-950">
-                    กำลังแสดงเฉพาะระเบียบวาระหลังวันปิดสมัยประชุม
+                    กำลังแสดงการ์ดกระทู้ถามที่ไม่ได้บรรจุหลังวันปิดสมัยประชุม (เรียงตามลำดับที่ยื่น)
                   </div>
                   <div className="text-[11px] text-amber-800/80">
-                    หลังวันที่ {formatThaiDateWithDayOfWeek(sessionClosingDate)} พบทั้งหมด {questionsAfterClosingCount} เรื่อง ใน {displayedSchedules.length} สัปดาห์ระเบียบวาระ
+                    ปิดสมัยประชุมวันที่ {formatThaiDateWithDayOfWeek(sessionClosingDate)} &bull; ไม่คาดการณ์ระเบียบวาระหลังวันปิดสมัยประชุม &bull; พบกระทู้ถามที่ไม่ได้บรรจุ {displayedUnscheduledQuestions.length} เรื่อง
                   </div>
                 </div>
               </div>
@@ -2070,9 +2239,151 @@ export default function App() {
             </div>
           )}
 
-          {/* Section 1-4: Weekly Schedules & Cards (วันบรรจุกระทู้ทุกวันจันทร์ + การ์ดกระทู้ 3 เรื่อง) */}
+          {/* Section 1-4: Edu Minister Unified View OR Unscheduled Cards View OR Weekly Schedules & Cards */}
           <div className="space-y-6">
-            {displayedSchedules.length === 0 ? (
+            {onlyEduMinisterFilter ? (
+              eduMinisterCardEntries.length === 0 ? (
+                <div className="text-center py-12 bg-white rounded-xl border border-indigo-200 p-6 shadow-2xs">
+                  <div className="w-12 h-12 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-3">
+                    <GraduationCap className="w-6 h-6" />
+                  </div>
+                  <p className="text-slate-800 font-bold text-sm">
+                    ไม่พบกระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ
+                  </p>
+                  <p className="text-slate-500 text-xs mt-1">
+                    ยังไม่มีกระทู้ถามที่ถามถึงรัฐมนตรีว่าการกระทรวงศึกษาธิการในระบบ
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyEduMinisterFilter(false)}
+                    className="mt-3 px-3.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                  >
+                    กลับไปแสดงทุกระเบียบวาระ
+                  </button>
+                </div>
+              ) : (
+                <section
+                  id="edu-minister-all-cards-section"
+                  className="rounded-xl shadow-sm border border-indigo-300 bg-white overflow-hidden"
+                >
+                  <div className="px-6 py-4 border-b border-indigo-200 bg-gradient-to-r from-indigo-50/95 via-sky-50/50 to-slate-50 flex flex-wrap justify-between items-center gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-indigo-700 text-white flex items-center justify-center font-bold text-xs shadow-xs shrink-0">
+                        <GraduationCap className="w-5 h-5 text-amber-300" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="font-bold text-lg text-slate-800 tracking-tight">
+                            กระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ (ทั้งหมด)
+                          </h3>
+                          <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-900 border border-indigo-300">
+                            เรียงตามลำดับที่ยื่น • {eduMinisterCardEntries.length} เรื่อง
+                          </span>
+                          <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-900 border border-sky-300">
+                            บรรจุแล้ว/คาดการณ์ {eduScheduledCount} เรื่อง
+                          </span>
+                          <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                            ไม่ได้บรรจุ {eduUnscheduledCount} เรื่อง
+                          </span>
+                        </div>
+                        <p className="text-slate-600 text-xs mt-0.5">
+                          แสดงการ์ดข้อมูลกระทู้ถาม รมว.ศึกษาธิการ ทั้งที่ได้รับการบรรจุในระเบียบวาระและยังไม่ได้รับการบรรจุทั้งหมด เรียงตามลำดับที่ยื่นจากน้อยไปมาก
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-6">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-2">
+                      {eduMinisterCardEntries.map((entry) => (
+                        <QuestionCard
+                          key={entry.question.id}
+                          scheduledItem={entry.scheduledItem}
+                          onOpenPostponeModal={handleOpenPostponeModal}
+                          isAdmin={userRole === 'admin'}
+                          meetingDate={entry.schedule?.date}
+                          meetingThaiDate={entry.schedule?.thaiDateFormatted}
+                          isSpecialMeeting={entry.schedule?.isSpecialMeeting}
+                          specialMeetingReason={entry.schedule?.specialMeetingReason}
+                          specialMeetings={specialMeetings}
+                          showMeetingDateBadge={entry.isScheduled}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )
+            ) : onlyAfterClosingFilter && sessionClosingDate ? (
+              displayedUnscheduledQuestions.length === 0 ? (
+                <div className="text-center py-12 bg-white rounded-xl border border-amber-200 p-6 shadow-2xs">
+                  <div className="w-12 h-12 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center mx-auto mb-3">
+                    <CheckCircle2 className="w-6 h-6" />
+                  </div>
+                  <p className="text-slate-800 font-bold text-sm">
+                    ไม่มีกระทู้ถามที่ไม่ได้บรรจุหลังวันปิดสมัยประชุม
+                  </p>
+                  <p className="text-slate-500 text-xs mt-1">
+                    กระทู้ถามทั้งหมดได้รับการบรรจุในระเบียบวาระการประชุมแล้ว หรือสามารถกดปุ่มด้านล่างเพื่อกลับไปดูทุกระเบียบวาระ
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOnlyAfterClosingFilter(false);
+                      setOnlyEduMinisterFilter(false);
+                    }}
+                    className="mt-3 px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                  >
+                    กลับไปแสดงทุกระเบียบวาระ
+                  </button>
+                </div>
+              ) : (
+                <section
+                  id="unscheduled-after-closing-section"
+                  className="rounded-xl shadow-sm border border-amber-300 bg-white overflow-hidden"
+                >
+                  <div className="px-6 py-4 border-b border-amber-200 bg-gradient-to-r from-amber-50/90 via-orange-50/40 to-slate-50 flex flex-wrap justify-between items-center gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-amber-600 text-white flex items-center justify-center font-bold text-xs shadow-xs shrink-0">
+                        <CalendarOff className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="font-bold text-lg text-slate-800 tracking-tight">
+                            กระทู้ถามที่ไม่ได้บรรจุหลังวันปิดสมัยประชุม
+                          </h3>
+                          <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                            เรียงตามลำดับที่ยื่น • {displayedUnscheduledQuestions.length} เรื่อง
+                          </span>
+                        </div>
+                        <p className="text-slate-600 text-xs mt-0.5">
+                          หลังวันที่ {formatThaiDateWithDayOfWeek(sessionClosingDate)} ไม่มีการคาดการณ์ระเบียบวาระ (แสดงเฉพาะกระทู้ถามที่ยังไม่ได้บรรจุ เรียงตามลำดับที่ยื่นจากน้อยไปมาก)
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-6">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-2">
+                      {displayedUnscheduledQuestions.map((q, idx) => (
+                        <QuestionCard
+                          key={q.id}
+                          scheduledItem={{
+                            question: q,
+                            slotNumber: idx + 1,
+                            isPostponedFromPrevious: false,
+                            isPostponedNow: !!q.postponedDate,
+                            projectionType: 'unscheduled_after_closing',
+                          }}
+                          onOpenPostponeModal={handleOpenPostponeModal}
+                          isAdmin={userRole === 'admin'}
+                          specialMeetings={specialMeetings}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )
+            ) : displayedSchedules.length === 0 ? (
               <div className="text-center py-12 bg-white rounded-xl border border-slate-200 p-6 shadow-2xs">
                 <div className="w-12 h-12 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-3">
                   <GraduationCap className="w-6 h-6" />
@@ -2080,8 +2391,6 @@ export default function App() {
                 <p className="text-slate-800 font-bold text-sm">
                   {onlyEduMinisterFilter
                     ? 'ไม่พบกระทู้ถาม รัฐมนตรีว่าการกระทรวงศึกษาธิการ ในเงื่อนไขที่เลือก'
-                    : onlyAfterClosingFilter
-                    ? 'ไม่พบระเบียบวาระการประชุมหลังวันปิดสมัยประชุมในจำนวนสัปดาห์ที่กำลังแสดงผล'
                     : 'ไม่พบระเบียบวาระการประชุมตามเงื่อนไขที่เลือก'}
                 </p>
                 <p className="text-slate-500 text-xs mt-1">
@@ -2128,33 +2437,48 @@ export default function App() {
           </div>
 
           {/* Remaining Questions Banner */}
-          {remainingQuestions.length > 0 && (
+          {!onlyAfterClosingFilter && !onlyEduMinisterFilter && remainingQuestions.length > 0 && (
             <div className="bg-amber-50 rounded-xl p-4 border border-amber-200 shadow-2xs text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Info className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>
-                  ยังมีกระทู้ถามรอคิวบรรจุในสัปดาห์ถัดๆ ไปอีก <strong>{remainingQuestions.length} เรื่อง</strong>
+                  {sessionClosingDate
+                    ? <>มีกระทู้ถามที่ยังไม่ได้บรรจุ (รอพิจารณาหลังวันปิดสมัยประชุม {formatThaiShortDate(sessionClosingDate)}) จำนวน <strong>{remainingQuestions.length} เรื่อง</strong></>
+                    : <>ยังมีกระทู้ถามรอคิวบรรจุในสัปดาห์ถัดๆ ไปอีก <strong>{remainingQuestions.length} เรื่อง</strong></>}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMaxWeeks((w) => w + 3)}
-                  className="text-xs font-semibold text-amber-800 hover:text-amber-950 underline cursor-pointer"
-                >
-                  + คำนวณเพิ่มอีก 3 สัปดาห์
-                </button>
-                <button
-                  type="button"
-                  id="btn-calculate-all-banner"
-                  onClick={handleCalculateAllAgendas}
-                  disabled={isCalculatingAll}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0369a1] hover:bg-[#075985] active:scale-95 text-white text-xs font-bold shadow-xs cursor-pointer transition-all"
-                  title="คำนวณและจัดสรรระเบียบวาระการประชุมให้ครบทุกกระทู้ที่ค้างอยู่ทันที"
-                >
-                  <Calculator className={`w-3.5 h-3.5 text-sky-200 ${isCalculatingAll ? 'animate-spin' : ''}`} />
-                  <span>คำนวณวาระทั้งหมดทันที</span>
-                </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                {sessionClosingDate ? (
+                  <button
+                    type="button"
+                    onClick={handleToggleAfterClosingFilter}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 active:scale-95 text-white text-xs font-bold shadow-xs cursor-pointer transition-all"
+                  >
+                    <CalendarOff className="w-3.5 h-3.5 text-amber-100" />
+                    <span>แสดงการ์ดกระทู้ที่ไม่ได้บรรจุ ({questionsAfterClosingCount} เรื่อง)</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setMaxWeeks((w) => w + 3)}
+                      className="text-xs font-semibold text-amber-800 hover:text-amber-950 underline cursor-pointer"
+                    >
+                      + คำนวณเพิ่มอีก 3 สัปดาห์
+                    </button>
+                    <button
+                      type="button"
+                      id="btn-calculate-all-banner"
+                      onClick={handleCalculateAllAgendas}
+                      disabled={isCalculatingAll}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0369a1] hover:bg-[#075985] active:scale-95 text-white text-xs font-bold shadow-xs cursor-pointer transition-all"
+                      title="คำนวณและจัดสรรระเบียบวาระการประชุมให้ครบทุกกระทู้ที่ค้างอยู่ทันที"
+                    >
+                      <Calculator className={`w-3.5 h-3.5 text-sky-200 ${isCalculatingAll ? 'animate-spin' : ''}`} />
+                      <span>คำนวณวาระทั้งหมดทันที</span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           )}

@@ -862,7 +862,8 @@ export function computeWeeklySchedules(
   startDate: string = '2026-08-31',
   maxWeeks: number = 8,
   customHolidays: Record<string, string> = THAI_PUBLIC_HOLIDAYS,
-  specialMeetings: Record<string, string> = {}
+  specialMeetings: Record<string, string> = {},
+  sessionClosingDate?: string
 ): {
   schedules: WeeklySchedule[];
   remainingQuestions: QuestionItem[];
@@ -955,6 +956,9 @@ export function computeWeeklySchedules(
 
       for (let w = 0; w < workingMondays.length; w++) {
         const m = workingMondays[w];
+        if (sessionClosingDate && m > sessionClosingDate && w > 0 && !explicitScheduledByMonday.has(m)) {
+          continue;
+        }
         const count = countByMonday.get(m) || 0;
         const askers = assignedAskersByMonday.get(m)!;
 
@@ -1054,6 +1058,11 @@ export function computeWeeklySchedules(
     const mondayDate = workingMondays[w];
     const scheduledQuestions: ScheduledQuestion[] = [];
     const isOfficial = explicitScheduledByMonday.has(mondayDate);
+
+    // กฎเกณฑ์: หลังวันที่ปิดสมัยประชุม ไม่ต้องคาดการณ์ระเบียบวาระ
+    if (sessionClosingDate && mondayDate > sessionClosingDate && w > 0 && !isOfficial) {
+      continue;
+    }
     
     // Track ALL askers scheduled for this Monday session (both postponed and regular)
     // to strictly enforce: "กระทู้ที่เลื่อนมาตอบวันเดียวกับที่จัดกระทู้ตามลำดับ ชื่อผู้ตั้งถามห้ามซ้ำกันได้ และให้เลื่อนไปจัดลำดับในสัปดาห์ถัดๆ ไปที่ชื่อผู้ตั้งถามไม่ซ้ำ"
@@ -1463,8 +1472,18 @@ export function computeWeeklySchedules(
   //    หากไม่มีวันนัดประชุมพิเศษในสัปดาห์นั้น ให้เลื่อนระเบียบวาระกระทู้ถามไปจัดในวันจันทร์ของสัปดาห์ถัดไป
   // (ซึ่งกระทู้ทั้งหมดได้ถูกเลื่อนไปยังวันประชุมเป้าหมายในกระบวนการจัดสรรคิวด้านบนเรียบร้อยแล้ว)
   const maxSimDate = workingMondays.length > 0 ? workingMondays[workingMondays.length - 1] : undefined;
+  const maxOfficialDate = Array.from(explicitScheduledByMonday.keys()).sort().pop();
+  const effectiveCancelledCutoff = sessionClosingDate
+    ? (maxOfficialDate && maxOfficialDate > sessionClosingDate ? maxOfficialDate : sessionClosingDate)
+    : maxSimDate;
+
   for (const cancelled of cancelledMondays) {
-    if (cancelled.date >= startDate && (!maxSimDate || cancelled.date <= maxSimDate)) {
+    if (
+      cancelled.date >= startDate &&
+      (!maxSimDate || cancelled.date <= maxSimDate) &&
+      (!sessionClosingDate || cancelled.date <= sessionClosingDate) &&
+      (!effectiveCancelledCutoff || cancelled.date <= effectiveCancelledCutoff)
+    ) {
       const notice = cancelled.rescheduledToSpecialDate
         ? `งดการประชุม (${cancelled.holidayName || 'งดการประชุม'}) • เลื่อนระเบียบวาระกระทู้ถามไปจัดในวันประชุมพิเศษ: ${formatThaiShortDate(cancelled.rescheduledToSpecialDate)}`
         : `งดการประชุม (${cancelled.holidayName || 'งดการประชุม'}) • เลื่อนระเบียบวาระไปจัดในวันจันทร์ถัดไป`;
@@ -1496,10 +1515,17 @@ export function computeWeeklySchedules(
     s.weekNumber = idx + 1;
   });
 
+  const maxScheduledDate = schedules.length > 0 ? schedules[schedules.length - 1].date : undefined;
+  const filteredSkippedHolidays = sessionClosingDate
+    ? skippedHolidays.filter(
+        (h) => h.date <= sessionClosingDate || (maxScheduledDate && h.date <= maxScheduledDate)
+      )
+    : skippedHolidays;
+
   return {
     schedules,
     remainingQuestions: pool,
-    skippedHolidays
+    skippedHolidays: filteredSkippedHolidays
   };
 }
 
@@ -1509,7 +1535,8 @@ export function computeWeeklySchedules(
  */
 export function auditScheduleCompliance(
   schedules: WeeklySchedule[],
-  allQuestions: QuestionItem[]
+  allQuestions: QuestionItem[],
+  sessionClosingDate?: string
 ): RuleComplianceAudit {
   const checks: RuleComplianceCheck[] = [];
 
@@ -1696,6 +1723,7 @@ export function auditScheduleCompliance(
       const item = history[h];
       const parsedTarget = item.isoDate || parseThaiOrISODate(item.rawDate);
       if (!parsedTarget) continue;
+      if (sessionClosingDate && parsedTarget > sessionClosingDate) continue;
 
       const foundInAnySchedule = schedules.some((s) =>
         s.questions.some(

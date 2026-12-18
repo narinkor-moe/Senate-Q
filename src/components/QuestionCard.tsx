@@ -1,6 +1,6 @@
 import React from 'react';
 import { ScheduledQuestion, QuestionItem, PostponeHistoryItem } from '../types';
-import { User, Briefcase, Clock, RotateCcw, Calendar, Sparkles, FileSpreadsheet, CheckCircle2, Lock, GraduationCap, Landmark, XCircle } from 'lucide-react';
+import { User, Briefcase, Clock, RotateCcw, Calendar, Sparkles, FileSpreadsheet, CheckCircle2, Lock, GraduationCap, Landmark, XCircle, CalendarOff } from 'lucide-react';
 import { formatThaiShortDate, formatThaiDateWithDayOfWeek, formatThaiNumericDate, parseThaiOrISODate, getLatestAgendaDate } from '../scheduler';
 import { getQuestionPostponeHistoryItems } from '../utils/postponeStats';
 
@@ -13,6 +13,7 @@ interface QuestionCardProps {
   isSpecialMeeting?: boolean;
   specialMeetingReason?: string;
   specialMeetings?: Record<string, string>;
+  showMeetingDateBadge?: boolean;
 }
 
 export const QuestionCard: React.FC<QuestionCardProps> = ({
@@ -24,6 +25,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   isSpecialMeeting,
   specialMeetingReason,
   specialMeetings,
+  showMeetingDateBadge = false,
 }) => {
   const { question, slotNumber, isPostponedFromPrevious, isPostponedNow } = scheduledItem;
   const isWithdrawn =
@@ -85,6 +87,8 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
               ? 'border-2 border-amber-400 bg-gradient-to-br from-indigo-50/30 via-amber-50/30 to-white shadow-sm'
               : isPostponedFromPrevious
               ? 'border-2 border-amber-400 shadow-sm bg-gradient-to-br from-indigo-50/30 via-amber-50/30 to-white'
+              : scheduledItem.projectionType === 'unscheduled_after_closing' || scheduledItem.projectionType === 'unscheduled'
+              ? 'border-2 border-amber-500/80 ring-1 ring-amber-300/60 bg-gradient-to-br from-indigo-50/30 via-amber-50/30 to-white shadow-sm hover:shadow-md'
               : 'border-2 border-indigo-600 ring-1 ring-indigo-300/70 bg-gradient-to-br from-indigo-50/40 via-white to-indigo-50/15 shadow-sm hover:shadow-md')
           : isAnswered
           ? 'border-2 border-emerald-600/70 bg-emerald-50/20 shadow-xs'
@@ -92,6 +96,8 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
           ? 'border-2 border-amber-400 bg-amber-50/40 shadow-sm'
           : isPostponedFromPrevious
           ? 'border-2 border-amber-400 shadow-sm bg-amber-50/40'
+          : scheduledItem.projectionType === 'unscheduled_after_closing' || scheduledItem.projectionType === 'unscheduled'
+          ? 'border-2 border-amber-500/80 ring-1 ring-amber-300/40 bg-gradient-to-br from-amber-50/30 via-white to-slate-50/30 shadow-sm hover:shadow-md'
           : scheduledItem.projectionType === 'projected_regular'
           ? 'border-2 border-indigo-500/80 ring-1 ring-indigo-300/40 bg-gradient-to-br from-indigo-50/20 via-white to-slate-50/30 shadow-sm hover:shadow-md'
           : 'border-2 border-[#0369a1] ring-1 ring-[#0369a1]/30 bg-gradient-to-br from-sky-50/25 via-white to-slate-50/30 shadow-sm hover:shadow-md hover:border-blue-700'
@@ -142,6 +148,11 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
             <Clock className="w-3 h-3" />
             ลำดับที่ {slotNumber} (เลื่อนวันตอบ)
           </span>
+        ) : scheduledItem.projectionType === 'unscheduled_after_closing' || scheduledItem.projectionType === 'unscheduled' ? (
+          <span className="inline-flex items-center gap-1 bg-amber-600 text-white px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wide shadow-2xs">
+            <CalendarOff className="w-3 h-3 text-amber-100 shrink-0" />
+            ลำดับที่ {slotNumber} (ไม่ได้บรรจุ)
+          </span>
         ) : scheduledItem.projectionType === 'projected_regular' ? (
           <span className="inline-flex items-center gap-1 bg-indigo-600 text-white px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wide shadow-2xs">
             <Sparkles className="w-3 h-3 text-indigo-200" />
@@ -157,6 +168,16 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         <span className="bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-0.5 rounded-full text-[10px] font-semibold">
           ลำดับที่ยื่น: {question.submittedOrder}
         </span>
+
+        {showMeetingDateBadge && meetingDate && (
+          <span
+            className="inline-flex items-center gap-1 bg-sky-100 text-sky-900 border border-sky-300 px-2.5 py-0.5 rounded-full text-[10px] font-bold"
+            title={meetingThaiDate || formatThaiDateWithDayOfWeek(meetingDate)}
+          >
+            <Calendar className="w-3 h-3 text-sky-700 shrink-0" />
+            <span>วาระ {formatThaiShortDate(meetingDate)}</span>
+          </span>
+        )}
       </div>
 
       {/* Main Topic Headline */}
@@ -356,19 +377,33 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
 
         {!isAnswered && !isWithdrawn && !isPostponedNow && !isPostponedFromPrevious && (
           <div className="mt-2 flex items-center gap-1.5 flex-wrap">
-            <span className="text-[11px] bg-sky-50 text-[#0369a1] px-2.5 py-1 rounded-md font-bold border border-sky-300 flex items-center gap-1.5 shadow-2xs">
-              <Landmark className="w-3.5 h-3.5 text-[#0369a1] shrink-0" />
-              <span>
-                {scheduledItem.projectionType === 'projected_regular'
-                  ? 'สถานะ: คาดการณ์การบรรจุล่วงหน้า'
-                  : 'สถานะ: บรรจุในวาระแล้ว'}
+            {scheduledItem.projectionType === 'unscheduled_after_closing' || scheduledItem.projectionType === 'unscheduled' ? (
+              <span className="text-[11px] bg-amber-50 text-amber-950 px-2.5 py-1 rounded-md font-bold border border-amber-300 flex items-center gap-1.5 shadow-2xs flex-wrap">
+                <CalendarOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>สถานะ: ยังไม่ได้บรรจุในระเบียบวาระ</span>
+                <span className="font-normal text-amber-800">
+                  {scheduledItem.projectionType === 'unscheduled_after_closing'
+                    ? '(ตกค้างหลังวันปิดสมัยประชุม • รอพิจารณาจัดวาระสมัยถัดไป)'
+                    : '(รอการพิจารณาจัดระเบียบวาระการประชุม)'}
+                </span>
               </span>
-              <span className="font-normal text-sky-900">
-                {scheduledItem.projectionType === 'projected_regular'
-                  ? '(ตามลำดับคิวและข้อบังคับ)'
-                  : '(บรรจุตามระเบียบวาระการประชุม)'}
+            ) : (
+              <span className="text-[11px] bg-sky-50 text-[#0369a1] px-2.5 py-1 rounded-md font-bold border border-sky-300 flex items-center gap-1.5 shadow-2xs flex-wrap">
+                <Landmark className="w-3.5 h-3.5 text-[#0369a1] shrink-0" />
+                <span>
+                  {scheduledItem.projectionType === 'projected_regular'
+                    ? 'สถานะ: คาดการณ์การบรรจุล่วงหน้า'
+                    : 'สถานะ: บรรจุในวาระแล้ว'}
+                </span>
+                <span className="font-normal text-sky-900">
+                  {showMeetingDateBadge && meetingThaiDate
+                    ? `(${meetingThaiDate})`
+                    : scheduledItem.projectionType === 'projected_regular'
+                    ? '(ตามลำดับคิวและข้อบังคับ)'
+                    : '(บรรจุตามระเบียบวาระการประชุม)'}
+                </span>
               </span>
-            </span>
+            )}
           </div>
         )}
       </div>
